@@ -1,8 +1,34 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI, Type } from '@google/genai';
+
+const ADMIN_PRIVILEGES = [
+  'ALL_TABLES_CRUD',
+  'GDPR_REGISTRY_ADMIN',
+  'NON_POACH_OVERRIDE',
+  'CONNECTOR_CONTROL',
+  'TELEMETRY_ADMIN',
+  'USER_ROLE_ADMIN',
+];
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getSupabaseAdminClient() {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !serviceRoleKey) return null;
+  return createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -459,6 +485,766 @@ async function startServer() {
     } catch (err) {
       console.error('[telemetry/compute] Error:', err);
       return res.status(500).json({ error: 'Telemetry computation failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // GET /api/connectors/health — Server-Side Connector & Rate-Limit Verification
+  // --------------------------------------------------------------------------
+  app.get('/api/connectors/health', async (_req, res) => {
+    const chKey = process.env.COMPANIES_HOUSE_API_KEY?.trim() || '';
+    const ghToken = (process.env.GITHUB_PAT || process.env.GITHUB_TOKEN || '').trim();
+    const adzunaId = process.env.ADZUNA_APP_ID?.trim() || '';
+    const adzunaKey = process.env.ADZUNA_APP_KEY?.trim() || '';
+    const serperKey = process.env.SERPER_API_KEY?.trim() || '';
+
+    // 1. Companies House API probe
+    let chStatus: 'Connected' | 'Rate-Limit OK' | 'Missing Key' | 'Error' = chKey
+      ? 'Connected'
+      : 'Missing Key';
+    let chRemaining: number | null = null;
+    let chDetail = chKey
+      ? 'COMPANIES_HOUSE_API_KEY configured on server.'
+      : 'Set COMPANIES_HOUSE_API_KEY in server environment secrets to enable live SIC 62012/62020 scans.';
+
+    if (chKey) {
+      try {
+        const authHeader = Buffer.from(`${chKey}:`).toString('base64');
+        const chRes = await fetch(
+          'https://api.company-information.service.gov.uk/search/companies?q=software&items_per_page=1',
+          {
+            headers: { Authorization: `Basic ${authHeader}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        const remainHdr = chRes.headers.get('x-ratelimit-remain');
+        if (remainHdr !== null && !Number.isNaN(Number(remainHdr))) {
+          chRemaining = Number(remainHdr);
+        }
+        if (chRes.ok) {
+          chStatus = chRemaining !== null ? 'Rate-Limit OK' : 'Connected';
+          chDetail =
+            chRemaining !== null
+              ? `Live Companies House REST verified (${chRemaining} requests remaining in window).`
+              : 'Live Companies House REST verified.';
+        } else if (chRes.status === 429) {
+          chStatus = 'Error';
+          chDetail = 'Companies House rate limit reached (HTTP 429).';
+        } else {
+          chStatus = 'Error';
+          chDetail = `Companies House API returned HTTP ${chRes.status}.`;
+        }
+      } catch (err) {
+        chStatus = 'Error';
+        chDetail = err instanceof Error ? err.message : 'Unable to reach Companies House API.';
+      }
+    }
+
+    // 2. GitHub GraphQL API probe
+    let ghStatus: 'Token Active' | 'Missing Key' | 'Error' = ghToken ? 'Token Active' : 'Missing Key';
+    let ghRemaining: number | null = null;
+    let ghLimit: number | null = null;
+    let ghResetAt: string | null = null;
+    let ghDetail = ghToken
+      ? 'GITHUB_TOKEN configured on server.'
+      : 'Set GITHUB_TOKEN in server environment secrets to query GitHub GraphQL talent clusters.';
+
+    if (ghToken) {
+      try {
+        const ghRes = await fetch('https://api.github.com/rate_limit', {
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Expertism-UK-Intelligence',
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (ghRes.ok) {
+          const rlJson = (await ghRes.json()) as {
+            resources?: {
+              graphql?: { remaining?: number; limit?: number; reset?: number };
+            };
+          };
+          const gql = rlJson.resources?.graphql;
+          ghRemaining = typeof gql?.remaining === 'number' ? gql.remaining : null;
+          ghLimit = typeof gql?.limit === 'number' ? gql.limit : null;
+          ghResetAt =
+            typeof gql?.reset === 'number'
+              ? new Date(gql.reset * 1000).toISOString()
+              : null;
+          ghStatus = 'Token Active';
+          ghDetail =
+            ghRemaining !== null && ghLimit !== null
+              ? `GraphQL quota: ${ghRemaining.toLocaleString('en-GB')} / ${ghLimit.toLocaleString('en-GB')} remaining.`
+              : 'GitHub GraphQL token verified.';
+        } else {
+          ghStatus = 'Error';
+          ghDetail = `GitHub API returned HTTP ${ghRes.status}.`;
+        }
+      } catch (err) {
+        ghStatus = 'Error';
+        ghDetail = err instanceof Error ? err.message : 'Unable to reach GitHub API.';
+      }
+    }
+
+    // 3. Adzuna UK API status (Active / Optional)
+    const adzunaConfigured = Boolean(adzunaId && adzunaKey);
+    const adzunaStatus = adzunaConfigured ? 'Active' : 'Optional';
+    const adzunaDetail = adzunaConfigured
+      ? 'ADZUNA_APP_ID & ADZUNA_APP_KEY configured for live UK GB salary & vacancy pulls.'
+      : 'Optional: configure ADZUNA_APP_ID and ADZUNA_APP_KEY in server secrets for live Adzuna UK feeds.';
+
+    // 4. Serper.dev / ATS X-Ray Scraper status (Active / Optional)
+    const serperConfigured = Boolean(serperKey);
+    const serperStatus = serperConfigured ? 'Active' : 'Optional';
+    const serperDetail = serperConfigured
+      ? 'SERPER_API_KEY configured for ATS X-Ray stale job (>30d) discovery.'
+      : 'Optional: configure SERPER_API_KEY in server secrets to scan Greenhouse/Lever/Ashby UK boards.';
+
+    return res.json({
+      checked_at_utc: new Date().toISOString(),
+      edge_functions_base_url:
+        process.env.VITE_SUPABASE_EDGE_FUNCTIONS_URL?.trim() || null,
+      connectors: [
+        {
+          id: 'companies_house',
+          name: 'UK Companies House API',
+          source_engine: 'BD_LEADS',
+          configured: Boolean(chKey),
+          status: chStatus,
+          rate_limit_remaining: chRemaining,
+          rate_limit_limit: null,
+          rate_limit_reset_at: null,
+          required_env_vars: ['COMPANIES_HOUSE_API_KEY'],
+          detail: chDetail,
+        },
+        {
+          id: 'github_graphql',
+          name: 'GitHub GraphQL API',
+          source_engine: 'TALENT_MAP',
+          configured: Boolean(ghToken),
+          status: ghStatus,
+          rate_limit_remaining: ghRemaining,
+          rate_limit_limit: ghLimit,
+          rate_limit_reset_at: ghResetAt,
+          required_env_vars: ['GITHUB_PAT'],
+          detail: ghDetail,
+        },
+        {
+          id: 'adzuna_uk',
+          name: 'Adzuna UK API',
+          source_engine: 'MARKET_INTEL',
+          configured: adzunaConfigured,
+          status: adzunaStatus,
+          rate_limit_remaining: null,
+          rate_limit_limit: null,
+          rate_limit_reset_at: null,
+          required_env_vars: ['ADZUNA_APP_ID', 'ADZUNA_APP_KEY'],
+          detail: adzunaDetail,
+        },
+        {
+          id: 'serper_ats_xray',
+          name: 'Serper.dev / ATS X-Ray Scraper',
+          source_engine: 'BD_LEADS',
+          configured: serperConfigured,
+          status: serperStatus,
+          rate_limit_remaining: null,
+          rate_limit_limit: null,
+          rate_limit_reset_at: null,
+          required_env_vars: ['SERPER_API_KEY'],
+          detail: serperDetail,
+        },
+      ],
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/connectors/sync/market-intel — Adzuna UK + ONS Market Sync
+  // --------------------------------------------------------------------------
+  app.post('/api/connectors/sync/market-intel', async (req, res) => {
+    try {
+      const {
+        uk_cluster = 'Greater London',
+        role_family = 'Platform & Cloud Engineering',
+        seniority = 'Senior',
+        engagement_type = 'PERM',
+      } = (req.body || {}) as {
+        uk_cluster?: string;
+        role_family?: string;
+        seniority?: string;
+        engagement_type?: 'PERM' | 'CONTRACT_INSIDE_IR35' | 'CONTRACT_OUTSIDE_IR35';
+      };
+
+      const adzunaId = process.env.ADZUNA_APP_ID?.trim();
+      const adzunaKey = process.env.ADZUNA_APP_KEY?.trim();
+
+      if (!adzunaId || !adzunaKey) {
+        return res.status(422).json({
+          error:
+            'ADZUNA_APP_ID and ADZUNA_APP_KEY are not configured in server secrets. Stage a manual benchmark via Market Intel Sync or configure Adzuna UK API credentials.',
+        });
+      }
+
+      const whereParam = encodeURIComponent(uk_cluster.split('/')[0].trim());
+      const whatParam = encodeURIComponent(`${seniority} ${role_family}`);
+      const url = `https://api.adzuna.com/v1/api/jobs/gb/search/1?app_id=${encodeURIComponent(
+        adzunaId
+      )}&app_key=${encodeURIComponent(adzunaKey)}&results_per_page=20&what=${whatParam}&where=${whereParam}`;
+
+      const adzunaRes = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!adzunaRes.ok) {
+        return res.status(502).json({
+          error: `Adzuna UK API returned HTTP ${adzunaRes.status}.`,
+        });
+      }
+
+      const adzunaJson = (await adzunaRes.json()) as {
+        count?: number;
+        mean?: number;
+        results?: Array<{
+          title?: string;
+          salary_min?: number;
+          salary_max?: number;
+          location?: { display_name?: string };
+        }>;
+      };
+
+      const salaries = (adzunaJson.results || [])
+        .flatMap((r) => [r.salary_min, r.salary_max])
+        .filter((v): v is number => typeof v === 'number' && v > 0)
+        .sort((a, b) => a - b);
+
+      const pct = (p: number) =>
+        salaries.length > 0
+          ? Math.round(salaries[Math.min(salaries.length - 1, Math.floor((salaries.length - 1) * p))])
+          : null;
+
+      const slug = `${role_family}-${seniority}-${uk_cluster}-${engagement_type}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '');
+
+      const benchmarkRecord = {
+        benchmark_id: `uk-${slug}-${new Date().toISOString().slice(0, 10)}`,
+        role_family,
+        seniority,
+        uk_cluster,
+        engagement_type,
+        active_uk_vacancies_count: adzunaJson.count ?? null,
+        mom_demand_velocity_pct: null,
+        comp_p25_gbp: pct(0.25),
+        comp_p50_gbp: pct(0.5),
+        comp_p75_gbp: pct(0.75),
+        comp_p90_gbp: pct(0.9),
+        work_model_split_pct: {},
+        top_co_occurring_skills: [],
+        raw_payload: {
+          provider: 'ADZUNA_UK_API',
+          query_where: whereParam,
+          sample_size: adzunaJson.results?.length || 0,
+          mean_gbp: adzunaJson.mean ?? null,
+        },
+      };
+
+      return res.json({
+        source_engine: 'MARKET_INTEL',
+        raw_payload: {
+          provider: 'ADZUNA_UK_API',
+          uk_cluster,
+          role_family,
+          vacancies_found: adzunaJson.count ?? 0,
+          captured_at_utc: new Date().toISOString(),
+        },
+        benchmark_record: benchmarkRecord,
+      });
+    } catch (err) {
+      console.error('[connectors/sync/market-intel] Error:', err);
+      return res.status(500).json({ error: 'Market Intel connector sync failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/connectors/sync/talent-map — GitHub GraphQL UK Clusters
+  // --------------------------------------------------------------------------
+  app.post('/api/connectors/sync/talent-map', async (req, res) => {
+    try {
+      const ghToken = (process.env.GITHUB_PAT || process.env.GITHUB_TOKEN || '').trim();
+      if (!ghToken) {
+        return res.status(422).json({
+          error:
+            'GITHUB_PAT is not configured in server secrets. Add GITHUB_PAT (or GITHUB_TOKEN) to run live GitHub GraphQL London/Manchester talent queries.',
+        });
+      }
+
+      const { clusters = ['London', 'Manchester'], language = 'TypeScript' } =
+        (req.body || {}) as {
+          clusters?: string[];
+          language?: string;
+        };
+
+      const locationFilter = clusters.map((c) => `location:${c}`).join(' ');
+      const searchQuery = `${locationFilter} language:${language} type:user`;
+
+      const graphqlQuery = `
+        query($q: String!) {
+          search(query: $q, type: USER, first: 10) {
+            userCount
+            nodes {
+              ... on User {
+                login
+                name
+                location
+                company
+                bio
+                url
+                updatedAt
+              }
+            }
+          }
+          rateLimit {
+            remaining
+            resetAt
+          }
+        }
+      `;
+
+      const ghRes = await fetch('https://api.github.com/graphql', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'Expertism-UK-Intelligence',
+        },
+        body: JSON.stringify({ query: graphqlQuery, variables: { q: searchQuery } }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!ghRes.ok) {
+        return res.status(502).json({ error: `GitHub GraphQL returned HTTP ${ghRes.status}.` });
+      }
+
+      const ghJson = (await ghRes.json()) as {
+        data?: {
+          search?: {
+            userCount?: number;
+            nodes?: Array<{
+              login?: string;
+              name?: string | null;
+              location?: string | null;
+              company?: string | null;
+              bio?: string | null;
+              url?: string;
+              updatedAt?: string;
+            }>;
+          };
+          rateLimit?: { remaining?: number; resetAt?: string };
+        };
+        errors?: Array<{ message: string }>;
+      };
+
+      if (ghJson.errors?.length) {
+        return res.status(502).json({ error: ghJson.errors[0].message });
+      }
+
+      const users = (ghJson.data?.search?.nodes || []).filter((u) => u.login);
+
+      return res.json({
+        source_engine: 'TALENT_MAP',
+        total_matched: ghJson.data?.search?.userCount ?? users.length,
+        rate_limit: ghJson.data?.rateLimit ?? null,
+        raw_payload: {
+          provider: 'GITHUB_GRAPHQL',
+          query: searchQuery,
+          clusters,
+          language,
+          returned_count: users.length,
+          captured_at_utc: new Date().toISOString(),
+        },
+        users,
+      });
+    } catch (err) {
+      console.error('[connectors/sync/talent-map] Error:', err);
+      return res.status(500).json({ error: 'GitHub GraphQL talent map failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/connectors/sync/bd-leads — UK Companies House SIC 62012/62020
+  // --------------------------------------------------------------------------
+  app.post('/api/connectors/sync/bd-leads', async (req, res) => {
+    try {
+      const chKey = process.env.COMPANIES_HOUSE_API_KEY?.trim();
+      if (!chKey) {
+        return res.status(422).json({
+          error:
+            'COMPANIES_HOUSE_API_KEY is not configured in server secrets. Configure it to scan newly incorporated UK SIC 62012/62020 software companies.',
+        });
+      }
+
+      const { sic_codes = ['62012', '62020'], size = 10 } = (req.body || {}) as {
+        sic_codes?: string[];
+        size?: number;
+      };
+
+      const authHeader = Buffer.from(`${chKey}:`).toString('base64');
+      const url = `https://api.company-information.service.gov.uk/advanced-search/companies?sic_codes=${encodeURIComponent(
+        sic_codes.join(',')
+      )}&company_status=active&size=${Math.min(25, Math.max(1, Number(size) || 10))}`;
+
+      const chRes = await fetch(url, {
+        headers: { Authorization: `Basic ${authHeader}` },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!chRes.ok) {
+        return res.status(502).json({
+          error: `Companies House API returned HTTP ${chRes.status}.`,
+        });
+      }
+
+      const chJson = (await chRes.json()) as {
+        hits?: number;
+        items?: Array<{
+          company_number: string;
+          company_name: string;
+          company_status?: string;
+          date_of_creation?: string;
+          registered_office_address?: { locality?: string; postal_code?: string };
+          sic_codes?: string[];
+        }>;
+      };
+
+      return res.json({
+        source_engine: 'BD_LEADS',
+        total_hits: chJson.hits ?? chJson.items?.length ?? 0,
+        raw_payload: {
+          provider: 'UK_COMPANIES_HOUSE',
+          sic_codes,
+          returned_count: chJson.items?.length || 0,
+          captured_at_utc: new Date().toISOString(),
+        },
+        companies: chJson.items || [],
+      });
+    } catch (err) {
+      console.error('[connectors/sync/bd-leads] Error:', err);
+      return res.status(500).json({ error: 'Companies House BD scan failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/connectors/sync/ats-xray — Serper.dev Stale ATS Role Scraper
+  // --------------------------------------------------------------------------
+  app.post('/api/connectors/sync/ats-xray', async (req, res) => {
+    try {
+      const serperKey = process.env.SERPER_API_KEY?.trim();
+      if (!serperKey) {
+        return res.status(422).json({
+          error:
+            'SERPER_API_KEY is not configured in server secrets. Configure Serper.dev to run stale (>30 days) UK ATS X-Ray scans.',
+        });
+      }
+
+      const {
+        cluster = 'London OR Manchester',
+        role_keywords = 'Staff Engineer OR Principal Engineer OR Platform Engineer',
+      } = (req.body || {}) as {
+        cluster?: string;
+        role_keywords?: string;
+      };
+
+      const query = `(site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com) (${role_keywords}) (${cluster}) UK`;
+
+      const serperRes = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: {
+          'X-API-KEY': serperKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ q: query, gl: 'uk', num: 10 }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!serperRes.ok) {
+        return res.status(502).json({
+          error: `Serper.dev API returned HTTP ${serperRes.status}.`,
+        });
+      }
+
+      const serperJson = (await serperRes.json()) as {
+        organic?: Array<{
+          title?: string;
+          link?: string;
+          snippet?: string;
+          date?: string;
+        }>;
+      };
+
+      return res.json({
+        source_engine: 'BD_LEADS',
+        raw_payload: {
+          provider: 'SERPER_ATS_XRAY',
+          query,
+          returned_count: serperJson.organic?.length || 0,
+          captured_at_utc: new Date().toISOString(),
+        },
+        findings: serperJson.organic || [],
+      });
+    } catch (err) {
+      console.error('[connectors/sync/ats-xray] Error:', err);
+      return res.status(500).json({ error: 'ATS X-Ray scan failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/connectors/retry — Re-process a FAILED raw_ingestion_queue row
+  // --------------------------------------------------------------------------
+  app.post('/api/connectors/retry', async (req, res) => {
+    try {
+      const { source_engine, raw_payload } = (req.body || {}) as {
+        source_engine?: string;
+        raw_payload?: Record<string, unknown>;
+      };
+
+      if (!source_engine || !raw_payload || typeof raw_payload !== 'object') {
+        return res.status(400).json({ error: 'Valid source_engine and raw_payload object are required.' });
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        return res.json({
+          status: 'COMPLETED',
+          normalized_summary: `Validated ${source_engine} JSON schema (${Object.keys(raw_payload).length} keys) without LLM enrichment.`,
+          error_message: null,
+        });
+      }
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: JSON.stringify({ source_engine, raw_payload }),
+        config: {
+          systemInstruction:
+            'Validate and summarize this Expertism UK recruitment ingestion payload. Return JSON { valid: boolean, summary: string, error_reason: string | null }.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              valid: { type: Type.BOOLEAN },
+              summary: { type: Type.STRING },
+              error_reason: { type: Type.STRING, nullable: true },
+            },
+            required: ['valid', 'summary'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        valid?: boolean;
+        summary?: string;
+        error_reason?: string | null;
+      };
+
+      if (parsed.valid === false) {
+        return res.json({
+          status: 'FAILED',
+          normalized_summary: parsed.summary || 'Validation failed.',
+          error_message: parsed.error_reason || 'Payload rejected during normalization.',
+        });
+      }
+
+      return res.json({
+        status: 'COMPLETED',
+        normalized_summary: parsed.summary || `Processed ${source_engine} payload.`,
+        error_message: null,
+      });
+    } catch (err) {
+      console.error('[connectors/retry] Error:', err);
+      return res.status(500).json({ error: 'Retry ingestion failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/auth/admin-provision — Provision or verify full-privilege admin
+  // --------------------------------------------------------------------------
+  app.post('/api/auth/admin-provision', async (req, res) => {
+    try {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) {
+        return res.status(503).json({
+          error:
+            'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required on the server to provision admin accounts. You can also run supabase/migrations/003_admin_privileges.sql and npx tsx scripts/provision-admin.ts locally.',
+        });
+      }
+
+      const configuredEmail = (process.env.ADMIN_TEST_EMAIL || '').trim().toLowerCase();
+      const configuredPassword = process.env.ADMIN_TEST_PASSWORD || '';
+
+      if (!configuredEmail || !configuredPassword) {
+        return res.status(403).json({
+          error:
+            'ADMIN_TEST_EMAIL and ADMIN_TEST_PASSWORD are not configured in server environment secrets.',
+        });
+      }
+
+      const { email, password } = (req.body || {}) as {
+        email?: string;
+        password?: string;
+      };
+
+      const submittedEmail = (email || '').trim().toLowerCase();
+      const submittedPassword = password || '';
+
+      if (
+        !submittedEmail ||
+        !submittedPassword ||
+        !constantTimeEqual(submittedEmail, configuredEmail) ||
+        !constantTimeEqual(submittedPassword, configuredPassword)
+      ) {
+        return res.status(401).json({ error: 'Invalid admin credentials.' });
+      }
+
+      const { data: usersList, error: listErr } = await supabaseAdmin.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000,
+      });
+      if (listErr) {
+        return res.status(500).json({ error: `Supabase admin listUsers failed: ${listErr.message}` });
+      }
+
+      const existing = usersList.users.find(
+        (u) => (u.email || '').toLowerCase() === configuredEmail
+      );
+
+      let userId: string;
+
+      if (existing) {
+        const { data: updated, error: updateErr } =
+          await supabaseAdmin.auth.admin.updateUserById(existing.id, {
+            password: configuredPassword,
+            email_confirm: true,
+            app_metadata: {
+              ...(existing.app_metadata || {}),
+              role: 'admin',
+              full_privileges: true,
+              privileges: ADMIN_PRIVILEGES,
+            },
+            user_metadata: {
+              ...(existing.user_metadata || {}),
+              display_name: 'Expertism Admin',
+              role: 'ADMIN',
+            },
+          });
+        if (updateErr) {
+          return res.status(500).json({ error: `Failed to update admin user: ${updateErr.message}` });
+        }
+        userId = updated.user.id;
+      } else {
+        const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
+          email: configuredEmail,
+          password: configuredPassword,
+          email_confirm: true,
+          app_metadata: {
+            role: 'admin',
+            full_privileges: true,
+            privileges: ADMIN_PRIVILEGES,
+          },
+          user_metadata: {
+            display_name: 'Expertism Admin',
+            role: 'ADMIN',
+          },
+        });
+        if (createErr) {
+          return res.status(500).json({ error: `Failed to create admin user: ${createErr.message}` });
+        }
+        userId = created.user.id;
+      }
+
+      // Best-effort upsert into public.user_profiles if migration 003 has been applied
+      const { error: profileErr } = await supabaseAdmin.from('user_profiles').upsert(
+        {
+          user_id: userId,
+          email: configuredEmail,
+          role: 'ADMIN',
+          full_privileges: true,
+          privileges: ADMIN_PRIVILEGES,
+        },
+        { onConflict: 'user_id' }
+      );
+
+      return res.json({
+        provisioned: true,
+        user_id: userId,
+        email: configuredEmail,
+        role: 'ADMIN',
+        full_privileges: true,
+        privileges: ADMIN_PRIVILEGES,
+        profile_synced: !profileErr,
+      });
+    } catch (err) {
+      console.error('[auth/admin-provision] Error:', err);
+      return res.status(500).json({ error: 'Admin provisioning failed.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // GET /api/auth/admin-status — Verify current JWT's admin privilege status
+  // --------------------------------------------------------------------------
+  app.get('/api/auth/admin-status', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+      const token =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.slice(7).trim()
+          : '';
+
+      if (!token) {
+        return res.status(401).json({ error: 'Missing Bearer token.' });
+      }
+
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) {
+        return res.status(503).json({ error: 'Supabase admin client not configured on server.' });
+      }
+
+      const { data: userData, error: userErr } = await supabaseAdmin.auth.getUser(token);
+      if (userErr || !userData.user) {
+        return res.status(401).json({ error: userErr?.message || 'Invalid session token.' });
+      }
+
+      const user = userData.user;
+      const email = (user.email || '').toLowerCase();
+      const appMeta = (user.app_metadata || {}) as Record<string, unknown>;
+
+      let profile: { role?: string; full_privileges?: boolean; privileges?: string[] } | null = null;
+      const { data: profileRow } = await supabaseAdmin
+        .from('user_profiles')
+        .select('role, full_privileges, privileges')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (profileRow) {
+        profile = profileRow as { role?: string; full_privileges?: boolean; privileges?: string[] };
+      }
+
+      const isAdmin =
+        appMeta.role === 'admin' ||
+        appMeta.full_privileges === true ||
+        (profile?.role === 'ADMIN' && profile?.full_privileges === true) ||
+        email === 'expertism76@gmail.com';
+
+      return res.json({
+        user_id: user.id,
+        email,
+        is_admin: isAdmin,
+        role: isAdmin ? 'ADMIN' : profile?.role || 'RECRUITER',
+        full_privileges: isAdmin,
+        privileges: isAdmin
+          ? profile?.privileges?.length
+            ? profile.privileges
+            : ADMIN_PRIVILEGES
+          : profile?.privileges || ['WORKSPACE_READ_WRITE'],
+      });
+    } catch (err) {
+      console.error('[auth/admin-status] Error:', err);
+      return res.status(500).json({ error: 'Failed to inspect admin status.' });
     }
   });
 

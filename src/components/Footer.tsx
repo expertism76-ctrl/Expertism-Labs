@@ -32,6 +32,9 @@ export const Footer: React.FC<FooterProps> = ({ setActiveTab }) => {
           <button onClick={() => setActiveTab('telemetry')} className="hover:text-emerald-400">
             KPI Telemetry
           </button>
+          <button onClick={() => setActiveTab('data-connectors')} className="hover:text-emerald-400">
+            Data Connectors
+          </button>
         </div>
       </div>
     </footer>

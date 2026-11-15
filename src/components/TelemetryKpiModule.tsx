@@ -8,6 +8,7 @@ import {
   PoundSterling,
   Loader2,
   CheckCircle2,
+  Database,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -18,19 +19,42 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
-import { DailyActivityLog, ExpertismTelemetryLog } from '../types/database';
+import {
+  DailyActivityLog,
+  ExpertismTelemetryLog,
+  RawIngestionQueueItem,
+} from '../types/database';
 import { ActivityCounterField } from '../hooks/useExpertismData';
 import { formatGbp } from '../lib/supabase';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
 
 interface TelemetryKpiModuleProps {
   todayLog: DailyActivityLog | null;
   activityLogs: DailyActivityLog[];
   latestTelemetry: ExpertismTelemetryLog | null;
   telemetryLogs: ExpertismTelemetryLog[];
+  ingestionQueue: RawIngestionQueueItem[];
   loadingActivity: boolean;
   loadingTelemetry: boolean;
+  loadingIngestionQueue: boolean;
   onIncrementCounter: (field: ActivityCounterField) => Promise<boolean>;
   onRefreshTelemetry: () => Promise<boolean>;
+  onEnqueueIngestion: (
+    sourceEngine: RawIngestionQueueItem['source_engine'],
+    rawPayload: Record<string, unknown>
+  ) => Promise<boolean>;
+  onUpdateIngestionStatus: (
+    id: string,
+    status: RawIngestionQueueItem['status'],
+    errorMessage?: string | null
+  ) => Promise<boolean>;
 }
 
 const KPI_BUTTONS: Array<{
@@ -38,11 +62,11 @@ const KPI_BUTTONS: Array<{
   label: string;
   shortLabel: string;
 }> = [
-  { field: 'outreach_sent', label: 'Outreach Sent', shortLabel: 'Outreach' },
-  { field: 'responses_received', label: 'Response', shortLabel: 'Responses' },
-  { field: 'screens_completed', label: 'Screen Completed', shortLabel: 'Screens' },
-  { field: 'bd_calls_made', label: 'BD Call', shortLabel: 'BD Calls' },
-  { field: 'terms_agreed', label: 'Terms Agreed', shortLabel: 'Terms' },
+  { field: 'outreach_sent', label: 'Outbound Outreach Sent', shortLabel: 'Outreach Sent' },
+  { field: 'responses_received', label: 'Candidate Response Received', shortLabel: 'Responses' },
+  { field: 'screens_completed', label: 'Screening Call Completed', shortLabel: 'Screens' },
+  { field: 'bd_calls_made', label: 'BD Call Logged', shortLabel: 'BD Calls' },
+  { field: 'terms_agreed', label: 'Terms Agreed', shortLabel: 'Terms Agreed' },
   { field: 'new_candidates_mapped', label: 'Candidate Mapped', shortLabel: 'Mapped' },
 ];
 
@@ -50,13 +74,27 @@ export const TelemetryKpiModule: React.FC<TelemetryKpiModuleProps> = ({
   todayLog,
   activityLogs,
   latestTelemetry,
+  ingestionQueue,
   loadingActivity,
   loadingTelemetry,
+  loadingIngestionQueue,
   onIncrementCounter,
   onRefreshTelemetry,
+  onEnqueueIngestion,
+  onUpdateIngestionStatus,
 }) => {
   const [incrementingField, setIncrementingField] = useState<ActivityCounterField | null>(null);
   const [syncingTelemetry, setSyncingTelemetry] = useState(false);
+
+  // Raw Ingestion Queue modal state
+  const [isQueueModalOpen, setIsQueueModalOpen] = useState(false);
+  const [sourceEngine, setSourceEngine] =
+    useState<RawIngestionQueueItem['source_engine']>('MARKET_INTEL');
+  const [rawJsonText, setRawJsonText] = useState(
+    '{\n  "uk_cluster": "Greater London",\n  "role_family": "Platform Engineering",\n  "observed_vacancies": 142\n}'
+  );
+  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [stagingPayload, setStagingPayload] = useState(false);
 
   const handleIncrement = async (field: ActivityCounterField) => {
     setIncrementingField(field);
@@ -68,6 +106,27 @@ export const TelemetryKpiModule: React.FC<TelemetryKpiModuleProps> = ({
     setSyncingTelemetry(true);
     await onRefreshTelemetry();
     setSyncingTelemetry(false);
+  };
+
+  const handleStagePayload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setJsonError(null);
+    let parsed: Record<string, unknown>;
+    try {
+      const candidate = JSON.parse(rawJsonText);
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        setJsonError('Payload must be a valid JSON object.');
+        return;
+      }
+      parsed = candidate as Record<string, unknown>;
+    } catch {
+      setJsonError('Invalid JSON syntax.');
+      return;
+    }
+    setStagingPayload(true);
+    const ok = await onEnqueueIngestion(sourceEngine, parsed);
+    setStagingPayload(false);
+    if (ok) setIsQueueModalOpen(false);
   };
 
   const chartData = [...activityLogs]
@@ -314,6 +373,155 @@ export const TelemetryKpiModule: React.FC<TelemetryKpiModuleProps> = ({
           </div>
         </section>
       )}
+
+      {/* Raw Ingestion Queue (Table 9: raw_ingestion_queue) */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <Database className="w-4 h-4 text-emerald-400" />
+              <span>Raw Ingestion Queue ({ingestionQueue.length})</span>
+            </h3>
+            <p className="text-[11px] text-slate-400 font-mono">
+              Table: raw_ingestion_queue — Scraper / API JSON staging before LLM extraction
+            </p>
+          </div>
+
+          <button
+            onClick={() => setIsQueueModalOpen(true)}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-bold border border-slate-700 flex items-center gap-1.5 shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Stage Raw Payload</span>
+          </button>
+        </div>
+
+        {loadingIngestionQueue ? (
+          <div className="h-24 rounded-xl bg-slate-950 border border-slate-800 animate-pulse" />
+        ) : ingestionQueue.length === 0 ? (
+          <div className="p-6 rounded-xl bg-slate-950 border border-dashed border-slate-800 text-center text-xs text-slate-400">
+            No items staged in <code className="text-emerald-400">raw_ingestion_queue</code>. Stage a scraper/API JSON payload for MARKET_INTEL, TALENT_MAP, or BD_LEADS.
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-h-80 overflow-y-auto">
+            {ingestionQueue.map((item) => (
+              <div
+                key={item.id}
+                className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-[10px] font-bold text-cyan-300">
+                      {item.source_engine}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border ${
+                        item.status === 'COMPLETED'
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                          : item.status === 'FAILED'
+                          ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                          : item.status === 'PROCESSING'
+                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {new Date(item.created_at_utc).toLocaleString('en-GB')}
+                    </span>
+                  </div>
+                  <code className="block text-[11px] font-mono text-slate-300 truncate max-w-2xl">
+                    {JSON.stringify(item.raw_payload)}
+                  </code>
+                  {item.error_message && (
+                    <p className="text-[11px] text-rose-400 font-mono">{item.error_message}</p>
+                  )}
+                </div>
+
+                <select
+                  value={item.status}
+                  onChange={(e) =>
+                    onUpdateIngestionStatus(
+                      item.id,
+                      e.target.value as RawIngestionQueueItem['status']
+                    )
+                  }
+                  className="bg-slate-900 text-xs font-mono text-emerald-400 px-2.5 py-1.5 rounded-lg border border-slate-700 shrink-0"
+                >
+                  <option value="PENDING">PENDING</option>
+                  <option value="PROCESSING">PROCESSING</option>
+                  <option value="COMPLETED">COMPLETED</option>
+                  <option value="FAILED">FAILED</option>
+                </select>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Stage Raw Payload Dialog */}
+      <Dialog open={isQueueModalOpen} onOpenChange={setIsQueueModalOpen}>
+        <DialogContent className="text-xs" onClose={() => setIsQueueModalOpen(false)}>
+          <DialogHeader>
+            <DialogTitle>Stage Raw Scraper / API Payload</DialogTitle>
+            <DialogDescription>
+              Enqueue raw UK market, talent, or BD JSON into <code className="text-emerald-400">raw_ingestion_queue</code> for <code className="text-emerald-400">process-expertism-engine</code>.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleStagePayload} className="space-y-4">
+            <div>
+              <label className="block font-semibold text-slate-300 mb-1">
+                Target Intelligence Engine
+              </label>
+              <select
+                value={sourceEngine}
+                onChange={(e) =>
+                  setSourceEngine(e.target.value as RawIngestionQueueItem['source_engine'])
+                }
+                className="w-full bg-slate-950 text-slate-200 px-3 py-2.5 rounded-xl border border-slate-800"
+              >
+                <option value="MARKET_INTEL">MARKET_INTEL</option>
+                <option value="TALENT_MAP">TALENT_MAP</option>
+                <option value="BD_LEADS">BD_LEADS</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-300 mb-1">
+                Raw JSON Payload
+              </label>
+              <textarea
+                rows={6}
+                required
+                value={rawJsonText}
+                onChange={(e) => setRawJsonText(e.target.value)}
+                className="w-full bg-slate-950 text-emerald-300 font-mono p-3 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500"
+              />
+              {jsonError && <p className="text-rose-400 mt-1 font-mono">{jsonError}</p>}
+            </div>
+
+            <DialogFooter>
+              <button
+                type="button"
+                onClick={() => setIsQueueModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={stagingPayload}
+                className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold flex items-center gap-2"
+              >
+                {stagingPayload && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Enqueue Payload</span>
+              </button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

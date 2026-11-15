@@ -258,3 +258,14 @@ export interface ToastItem {
   title: string;
   message?: string;
 }
+
+export interface UserProfile {
+  user_id: string;
+  email: string;
+  role: 'ADMIN' | 'RECRUITER';
+  full_privileges: boolean;
+  privileges: string[];
+  created_at_utc?: string;
+  updated_at_utc?: string;
+}
+

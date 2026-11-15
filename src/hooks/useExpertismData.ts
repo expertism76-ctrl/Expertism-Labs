@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Session } from '@supabase/supabase-js';
+import { toast } from 'sonner';
 import { supabase } from '../lib/supabase';
 import {
   UkMarketBenchmark,
@@ -19,7 +20,11 @@ import {
   PriorityTier,
   UkRtwConfidence,
   OutreachTier,
+  GdprSuppressionEntry,
+  RawIngestionQueueItem,
+  UserProfile,
 } from '../types/database';
+import { fireSuccessConfetti } from '../utils/confetti';
 
 export type ActivityCounterField =
   | 'new_candidates_mapped'
@@ -98,21 +103,17 @@ async function computeSha256Hex(input: string): Promise<string> {
 export function useExpertismData(session: Session) {
   const userId = session.user.id;
 
-  // Toasts
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  // Sonner-backed toast helper preserving shared signature
   const addToast = useCallback(
     (type: ToastItem['type'], title: string, message?: string) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-4), { id, type, title, message }]);
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 5000);
+      const options = message ? { description: message } : undefined;
+      if (type === 'success') toast.success(title, options);
+      else if (type === 'error') toast.error(title, options);
+      else if (type === 'warning') toast.warning(title, options);
+      else toast.info(title, options);
     },
     []
   );
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
 
   // Filters
   const [benchmarkFilter, setBenchmarkFilter] = useState<BenchmarkFilter>({
@@ -141,6 +142,9 @@ export function useExpertismData(session: Session) {
   const [submissions, setSubmissions] = useState<JobSubmissionWithDetails[]>([]);
   const [activityLogs, setActivityLogs] = useState<DailyActivityLog[]>([]);
   const [telemetryLogs, setTelemetryLogs] = useState<ExpertismTelemetryLog[]>([]);
+  const [gdprSuppressionList, setGdprSuppressionList] = useState<GdprSuppressionEntry[]>([]);
+  const [ingestionQueue, setIngestionQueue] = useState<RawIngestionQueueItem[]>([]);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
 
   // Loading states
   const [loadingBenchmarks, setLoadingBenchmarks] = useState(true);
@@ -150,8 +154,19 @@ export function useExpertismData(session: Session) {
   const [loadingSubmissions, setLoadingSubmissions] = useState(true);
   const [loadingActivity, setLoadingActivity] = useState(true);
   const [loadingTelemetry, setLoadingTelemetry] = useState(true);
+  const [loadingSuppression, setLoadingSuppression] = useState(true);
+  const [loadingIngestionQueue, setLoadingIngestionQueue] = useState(true);
 
-  const [realtimeStatus, setRealtimeStatus] = useState<'CONNECTING' | 'SUBSCRIBED' | 'ERROR'>('CONNECTING');
+  const [realtimeStatus, setRealtimeStatus] = useState<'CONNECTING' | 'SUBSCRIBED' | 'ERROR'>(
+    'CONNECTING'
+  );
+
+  const isAdmin = useMemo(() => {
+    if (userProfile?.role === 'ADMIN' && userProfile?.full_privileges) return true;
+    const appMeta = session.user.app_metadata as Record<string, unknown> | undefined;
+    if (appMeta?.role === 'admin' || appMeta?.full_privileges === true) return true;
+    return (session.user.email || '').toLowerCase() === 'expertism76@gmail.com';
+  }, [userProfile, session.user]);
 
   // --------------------------------------------------------------------------
   // MODULE 1 QUERIES: uk_market_benchmarks & jobs
@@ -308,18 +323,41 @@ export function useExpertismData(session: Session) {
   }, [addToast]);
 
   // --------------------------------------------------------------------------
+  // RBAC PROFILE QUERY: public.user_profiles
+  // --------------------------------------------------------------------------
+  const fetchUserProfile = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('user_profiles')
+        .select('*')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (!error && data) {
+        setUserProfile(data as UserProfile);
+      }
+    } catch {
+      // Migration 003 may not be applied yet; app_metadata/email fallback still applies.
+    }
+  }, [userId]);
+
+  // --------------------------------------------------------------------------
   // MODULE 5 QUERIES: daily_activity_logs & expertism_telemetry_logs
   // --------------------------------------------------------------------------
   const fetchActivityLogs = useCallback(async () => {
     setLoadingActivity(true);
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from('daily_activity_logs')
         .select('*')
-        .eq('user_id', userId)
         .order('log_date', { ascending: false })
-        .limit(30);
+        .limit(isAdmin ? 60 : 30);
 
+      if (!isAdmin) {
+        query = query.eq('user_id', userId);
+      }
+
+      const { data, error } = await query;
       if (error) throw error;
       setActivityLogs((data as DailyActivityLog[]) || []);
     } catch (err) {
@@ -331,7 +369,7 @@ export function useExpertismData(session: Session) {
     } finally {
       setLoadingActivity(false);
     }
-  }, [userId, addToast]);
+  }, [userId, isAdmin, addToast]);
 
   const fetchTelemetryLogs = useCallback(async () => {
     setLoadingTelemetry(true);
@@ -355,6 +393,53 @@ export function useExpertismData(session: Session) {
     }
   }, [addToast]);
 
+  // --------------------------------------------------------------------------
+  // TABLES 8 & 9 QUERIES: gdpr_suppression_list & raw_ingestion_queue
+  // --------------------------------------------------------------------------
+  const fetchGdprSuppressionList = useCallback(async () => {
+    setLoadingSuppression(true);
+    try {
+      const { data, error } = await supabase
+        .from('gdpr_suppression_list')
+        .select('*')
+        .order('suppressed_at_utc', { ascending: false })
+        .limit(100);
+
+      if (error) throw error;
+      setGdprSuppressionList((data as GdprSuppressionEntry[]) || []);
+    } catch (err) {
+      addToast(
+        'error',
+        'Failed to load GDPR Suppression Registry',
+        err instanceof Error ? err.message : 'Unknown error'
+      );
+    } finally {
+      setLoadingSuppression(false);
+    }
+  }, [addToast]);
+
+  const fetchIngestionQueue = useCallback(async () => {
+    setLoadingIngestionQueue(true);
+    try {
+      const { data, error } = await supabase
+        .from('raw_ingestion_queue')
+        .select('*')
+        .order('created_at_utc', { ascending: false })
+        .limit(50);
+
+      if (error) throw error;
+      setIngestionQueue((data as RawIngestionQueueItem[]) || []);
+    } catch (err) {
+      addToast(
+        'error',
+        'Failed to load Raw Ingestion Queue',
+        err instanceof Error ? err.message : 'Unknown error'
+      );
+    } finally {
+      setLoadingIngestionQueue(false);
+    }
+  }, [addToast]);
+
   // Initial load + filter reactive reloads
   useEffect(() => {
     fetchBenchmarks(benchmarkFilter);
@@ -365,12 +450,24 @@ export function useExpertismData(session: Session) {
   }, [talentFilter, fetchCandidates]);
 
   useEffect(() => {
+    fetchUserProfile();
     fetchJobs();
     fetchBdLeads();
     fetchSubmissions();
     fetchActivityLogs();
     fetchTelemetryLogs();
-  }, [fetchJobs, fetchBdLeads, fetchSubmissions, fetchActivityLogs, fetchTelemetryLogs]);
+    fetchGdprSuppressionList();
+    fetchIngestionQueue();
+  }, [
+    fetchUserProfile,
+    fetchJobs,
+    fetchBdLeads,
+    fetchSubmissions,
+    fetchActivityLogs,
+    fetchTelemetryLogs,
+    fetchGdprSuppressionList,
+    fetchIngestionQueue,
+  ]);
 
   // --------------------------------------------------------------------------
   // SUPABASE REALTIME SUBSCRIPTIONS
@@ -428,6 +525,20 @@ export function useExpertismData(session: Session) {
           fetchActivityLogs();
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'gdpr_suppression_list' },
+        () => {
+          fetchGdprSuppressionList();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'raw_ingestion_queue' },
+        () => {
+          fetchIngestionQueue();
+        }
+      )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') setRealtimeStatus('SUBSCRIBED');
         else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') setRealtimeStatus('ERROR');
@@ -445,10 +556,12 @@ export function useExpertismData(session: Session) {
     fetchJobs,
     fetchBenchmarks,
     fetchActivityLogs,
+    fetchGdprSuppressionList,
+    fetchIngestionQueue,
   ]);
 
   // --------------------------------------------------------------------------
-  // MUTATIONS
+  // MUTATIONS (Optimistic UI + Automatic Rollback on Error)
   // --------------------------------------------------------------------------
 
   // Module 1: Create/Edit job + Trigger Prompt 1 Calibration endpoint / Edge Function
@@ -497,7 +610,11 @@ export function useExpertismData(session: Session) {
               : [],
           };
         } else {
-          addToast('warning', 'Calibration endpoint returned non-200', 'Saving brief without calibration score.');
+          addToast(
+            'warning',
+            'Calibration endpoint returned non-200',
+            'Saving brief without calibration score.'
+          );
         }
 
         const payload = {
@@ -570,7 +687,11 @@ export function useExpertismData(session: Session) {
 
         if (error) throw error;
         await fetchBenchmarks();
-        addToast('success', 'UK Market Benchmark Synced', `${params.role_family} (${params.uk_cluster})`);
+        addToast(
+          'success',
+          'UK Market Benchmark Synced',
+          `${params.role_family} (${params.uk_cluster})`
+        );
         return true;
       } catch (err) {
         addToast(
@@ -590,6 +711,23 @@ export function useExpertismData(session: Session) {
       try {
         const normalizedKey = `${input.full_name.trim().toLowerCase()}|${input.linkedin_slug_or_email.trim().toLowerCase()}`;
         const candidateGoldenId = await computeSha256Hex(normalizedKey);
+
+        // Enforce permanent UK GDPR suppression check before creating record
+        const { data: suppressedMatch, error: supCheckErr } = await supabase
+          .from('gdpr_suppression_list')
+          .select('email_or_profile_sha256, suppression_reason')
+          .eq('email_or_profile_sha256', candidateGoldenId)
+          .maybeSingle();
+
+        if (supCheckErr) throw supCheckErr;
+        if (suppressedMatch) {
+          addToast(
+            'error',
+            'UK GDPR Suppression Match',
+            `Candidate SHA-256 is permanently suppressed (${suppressedMatch.suppression_reason}).`
+          );
+          return false;
+        }
 
         const { error } = await supabase.from('uk_talent_golden_records').insert({
           candidate_golden_id: candidateGoldenId,
@@ -618,7 +756,11 @@ export function useExpertismData(session: Session) {
 
         if (error) throw error;
         await fetchCandidates();
-        addToast('success', 'UK Candidate Added to Talent Graph', `SHA-256 ID: ${candidateGoldenId.slice(0, 12)}...`);
+        addToast(
+          'success',
+          'UK Candidate Added to Talent Graph',
+          `SHA-256 ID: ${candidateGoldenId.slice(0, 12)}...`
+        );
         return true;
       } catch (err) {
         addToast(
@@ -632,52 +774,123 @@ export function useExpertismData(session: Session) {
     [fetchCandidates, addToast]
   );
 
-  // Module 2: One-click UK GDPR Opt-Out / Suppress
+  // Module 2: Two-step UK GDPR Opt-Out / Suppress with optimistic UI + rollback
   const suppressCandidateGdpr = useCallback(
-    async (candidate: UkTalentGoldenRecord, reason = 'UK_GDPR_ART_21_OPT_OUT') => {
+    async (
+      candidate: UkTalentGoldenRecord,
+      reason = 'Candidate requested removal / Right to be forgotten'
+    ) => {
+      const previousCandidates = candidates;
+      const previousSuppression = gdprSuppressionList;
+      const previousSubmissions = submissions;
+      const nowIso = new Date().toISOString();
+
+      // Optimistic lock across Talent Graph, Suppression List, and Pipeline Submissions
+      setCandidates((prev) =>
+        prev.map((c) =>
+          c.candidate_golden_id === candidate.candidate_golden_id
+            ? { ...c, do_not_contact: true, block_reason: 'GDPR_SUPPRESSED' }
+            : c
+        )
+      );
+      setSubmissions((prev) =>
+        prev.map((sub) =>
+          sub.candidate_golden_id === candidate.candidate_golden_id && sub.uk_talent_golden_records
+            ? {
+                ...sub,
+                uk_talent_golden_records: {
+                  ...sub.uk_talent_golden_records,
+                  do_not_contact: true,
+                  block_reason: 'GDPR_SUPPRESSED',
+                },
+              }
+            : sub
+        )
+      );
+      setGdprSuppressionList((prev) => [
+        {
+          email_or_profile_sha256: candidate.candidate_golden_id,
+          suppression_reason: reason,
+          suppressed_at_utc: nowIso,
+        },
+        ...prev.filter((e) => e.email_or_profile_sha256 !== candidate.candidate_golden_id),
+      ]);
+
       try {
-        const { error: suppErr } = await supabase
-          .from('gdpr_suppression_list')
-          .upsert(
-            {
-              email_or_profile_sha256: candidate.candidate_golden_id,
-              suppression_reason: reason,
-            },
-            { onConflict: 'email_or_profile_sha256' }
-          );
+        // Step 1: Record immutable SHA-256 hash in gdpr_suppression_list
+        const { error: suppErr } = await supabase.from('gdpr_suppression_list').upsert(
+          {
+            email_or_profile_sha256: candidate.candidate_golden_id,
+            suppression_reason: reason,
+          },
+          { onConflict: 'email_or_profile_sha256' }
+        );
         if (suppErr) throw suppErr;
 
+        // Step 2: Lock uk_talent_golden_records record
         const { error: updateErr } = await supabase
           .from('uk_talent_golden_records')
           .update({
             do_not_contact: true,
-            block_reason: reason,
+            block_reason: 'GDPR_SUPPRESSED',
           })
           .eq('candidate_golden_id', candidate.candidate_golden_id);
         if (updateErr) throw updateErr;
 
-        await fetchCandidates();
+        await Promise.all([fetchCandidates(), fetchGdprSuppressionList(), fetchSubmissions()]);
         addToast(
           'warning',
-          'UK GDPR Suppression Recorded',
-          `${candidate.full_name} permanently locked in gdpr_suppression_list.`
+          'UK GDPR Suppression Applied',
+          `${candidate.full_name} permanently suppressed and blocked from outreach & job mapping.`
         );
         return true;
       } catch (err) {
+        // Automatic rollback on failure
+        setCandidates(previousCandidates);
+        setGdprSuppressionList(previousSuppression);
+        setSubmissions(previousSubmissions);
         addToast(
           'error',
-          'GDPR Suppression Failed',
+          'GDPR Suppression Failed — Rolled Back',
           err instanceof Error ? err.message : 'Unknown error'
         );
         return false;
       }
     },
-    [fetchCandidates, addToast]
+    [
+      candidates,
+      gdprSuppressionList,
+      submissions,
+      fetchCandidates,
+      fetchGdprSuppressionList,
+      fetchSubmissions,
+      addToast,
+    ]
   );
 
-  // Module 3: Toggle Active Client & Non-Poach (fires Postgres trigger sync_client_non_poach)
+  // Module 3: Toggle Active Client & Non-Poach with optimistic update + rollback
   const toggleClientNonPoach = useCallback(
     async (lead: UkBdLead, enable: boolean) => {
+      const previousLeads = bdLeads;
+      const previousCandidates = candidates;
+      const normalizedDomain = lead.domain.toLowerCase().trim();
+
+      // Optimistic local UI update
+      setBdLeads((prev) =>
+        prev.map((l) =>
+          l.id === lead.id ? { ...l, is_active_client: enable, non_poach_active: enable } : l
+        )
+      );
+      if (enable) {
+        setCandidates((prev) =>
+          prev.map((c) =>
+            c.current_employer_domain?.toLowerCase().trim() === normalizedDomain
+              ? { ...c, do_not_contact: true, block_reason: 'ACTIVE_CLIENT_NON_POACH' }
+              : c
+          )
+        );
+      }
+
       try {
         const { error } = await supabase
           .from('uk_bd_leads')
@@ -688,32 +901,42 @@ export function useExpertismData(session: Session) {
           .eq('id', lead.id);
 
         if (error) throw error;
+
         await Promise.all([fetchBdLeads(), fetchCandidates()]);
         addToast(
-          enable ? 'warning' : 'info',
-          enable ? 'Converted to Active Client + Non-Poach Enabled' : 'Non-Poach Protection Disabled',
+          enable ? 'success' : 'info',
           enable
-            ? `Postgres trigger sync_client_non_poach() locked current employees of ${lead.domain} in the Talent Graph.`
-            : `${lead.company_name} non-poach flag cleared.`
+            ? 'Active Client & Non-Poach Protection Enabled'
+            : 'Non-Poach Protection Disabled',
+          enable
+            ? `${lead.company_name}'s engineering team (${lead.domain}) has been automatically protected against outbound sourcing via sync_client_non_poach().`
+            : `${lead.company_name} non-poach lock cleared.`
         );
         return true;
       } catch (err) {
+        // Automatic rollback
+        setBdLeads(previousLeads);
+        setCandidates(previousCandidates);
         addToast(
           'error',
-          'Failed to update Non-Poach status',
+          'Non-Poach Update Failed — Rolled Back',
           err instanceof Error ? err.message : 'Unknown error'
         );
         return false;
       }
     },
-    [fetchBdLeads, fetchCandidates, addToast]
+    [bdLeads, candidates, fetchBdLeads, fetchCandidates, addToast]
   );
 
   // Module 3: Create UK BD Lead
   const createBdLead = useCallback(
     async (input: CreateBdLeadInput) => {
       try {
-        const cleanDomain = input.domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+        const cleanDomain = input.domain
+          .trim()
+          .toLowerCase()
+          .replace(/^https?:\/\//, '')
+          .replace(/\/.*$/, '');
         const companyId = `uk-${cleanDomain.replace(/[^a-z0-9]+/g, '-')}`;
 
         const { error } = await supabase.from('uk_bd_leads').insert({
@@ -788,37 +1011,62 @@ export function useExpertismData(session: Session) {
     [fetchSubmissions, addToast]
   );
 
-  // Module 4: Move submission stage & stamp SLA timestamps
+  // Module 4: Move submission stage with optimistic UI, SLA timestamping & rollback
   const moveSubmissionStage = useCallback(
     async (
       submission: JobSubmissionWithDetails,
       nextStage: SubmissionStage,
       declineOrRejectReason?: string
     ) => {
-      try {
-        const nowIso = new Date().toISOString();
-        const updates: Record<string, unknown> = {
-          stage: nextStage,
-        };
+      if (submission.stage === nextStage && !declineOrRejectReason) {
+        return true;
+      }
 
-        if (nextStage === 'CV_SUBMITTED') {
-          updates.t1_cv_submitted_at = submission.t1_cv_submitted_at ?? nowIso;
-        } else if (nextStage === 'INTERVIEW_1' || nextStage === 'INTERVIEW_FINAL') {
-          updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
-        } else if (nextStage === 'OFFER_EXTENDED') {
-          updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
-          updates.t3_offer_extended_at = submission.t3_offer_extended_at ?? nowIso;
-        } else if (nextStage === 'PLACED') {
-          updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
-          updates.t3_offer_extended_at = submission.t3_offer_extended_at ?? nowIso;
-          updates.t4_offer_signed_at = submission.t4_offer_signed_at ?? nowIso;
-        } else if (nextStage === 'REJECTED' || nextStage === 'WITHDRAWN') {
-          updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
-          if (declineOrRejectReason) {
-            updates.decline_or_reject_reason = declineOrRejectReason;
-          }
+      const previousSubmissions = submissions;
+      const nowIso = new Date().toISOString();
+
+      const updates: {
+        stage: SubmissionStage;
+        t1_cv_submitted_at?: string | null;
+        t2_client_feedback_at?: string | null;
+        t3_offer_extended_at?: string | null;
+        t4_offer_signed_at?: string | null;
+        decline_or_reject_reason?: string | null;
+      } = {
+        stage: nextStage,
+      };
+
+      if (nextStage === 'CV_SUBMITTED') {
+        updates.t1_cv_submitted_at = submission.t1_cv_submitted_at ?? nowIso;
+      } else if (nextStage === 'INTERVIEW_1' || nextStage === 'INTERVIEW_FINAL') {
+        updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
+      } else if (nextStage === 'OFFER_EXTENDED') {
+        updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
+        updates.t3_offer_extended_at = submission.t3_offer_extended_at ?? nowIso;
+      } else if (nextStage === 'PLACED') {
+        updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
+        updates.t3_offer_extended_at = submission.t3_offer_extended_at ?? nowIso;
+        updates.t4_offer_signed_at = submission.t4_offer_signed_at ?? nowIso;
+      } else if (nextStage === 'REJECTED' || nextStage === 'WITHDRAWN') {
+        updates.t2_client_feedback_at = submission.t2_client_feedback_at ?? nowIso;
+        if (declineOrRejectReason !== undefined) {
+          updates.decline_or_reject_reason = declineOrRejectReason;
         }
+      }
 
+      // Optimistic local UI update
+      setSubmissions((prev) =>
+        prev.map((item) =>
+          item.id === submission.id
+            ? {
+                ...item,
+                ...updates,
+              }
+            : item
+        )
+      );
+
+      try {
         const { error } = await supabase
           .from('job_submissions')
           .update(updates)
@@ -828,7 +1076,13 @@ export function useExpertismData(session: Session) {
 
         // If CV_SUBMITTED reached >= 3 CVs on this job and first_3_cvs_submitted_at_utc is null, stamp it
         if (nextStage === 'CV_SUBMITTED') {
-          const cvStages = new Set(['CV_SUBMITTED', 'INTERVIEW_1', 'INTERVIEW_FINAL', 'OFFER_EXTENDED', 'PLACED']);
+          const cvStages = new Set([
+            'CV_SUBMITTED',
+            'INTERVIEW_1',
+            'INTERVIEW_FINAL',
+            'OFFER_EXTENDED',
+            'PLACED',
+          ]);
           const submittedForJob = submissions.filter(
             (s) => s.job_id === submission.job_id && (s.id === submission.id || cvStages.has(s.stage))
           );
@@ -838,22 +1092,33 @@ export function useExpertismData(session: Session) {
               .from('jobs')
               .update({ first_3_cvs_submitted_at_utc: nowIso })
               .eq('id', submission.job_id);
+            await fetchJobs();
           }
         }
 
+        if (nextStage === 'PLACED') {
+          fireSuccessConfetti();
+        }
+
         await fetchSubmissions();
-        addToast('success', 'Pipeline Stage Updated', `Moved to ${nextStage} with SLA timestamp.`);
+        addToast(
+          'success',
+          'Pipeline Stage Updated',
+          `${submission.uk_talent_golden_records?.full_name || 'Candidate'} moved to ${nextStage}.`
+        );
         return true;
       } catch (err) {
+        // Automatic rollback on failure
+        setSubmissions(previousSubmissions);
         addToast(
           'error',
-          'Failed to update pipeline stage',
+          'Stage Move Failed — Rolled Back',
           err instanceof Error ? err.message : 'Unknown error'
         );
         return false;
       }
     },
-    [submissions, jobs, fetchSubmissions, addToast]
+    [submissions, jobs, fetchJobs, fetchSubmissions, addToast]
   );
 
   // Module 5: Compute & save Prompt 4 telemetry snapshot
@@ -896,25 +1161,37 @@ export function useExpertismData(session: Session) {
     [activityLogs, submissions, jobs, fetchTelemetryLogs, addToast]
   );
 
-  // Module 5: Quick-increment +1 activity counter UPSERT
+  // Module 5: Quick-increment +1 activity counter UPSERT with optimistic UI + rollback
   const incrementActivityCounter = useCallback(
     async (field: ActivityCounterField) => {
+      const previousLogs = activityLogs;
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const existing = activityLogs.find((l) => l.user_id === userId && l.log_date === todayStr);
+
+      const nextRow = {
+        user_id: userId,
+        log_date: todayStr,
+        new_candidates_mapped: existing?.new_candidates_mapped ?? 0,
+        outreach_sent: existing?.outreach_sent ?? 0,
+        responses_received: existing?.responses_received ?? 0,
+        screens_completed: existing?.screens_completed ?? 0,
+        bd_calls_made: existing?.bd_calls_made ?? 0,
+        terms_agreed: existing?.terms_agreed ?? 0,
+      };
+      nextRow[field] = (nextRow[field] || 0) + 1;
+
+      const optimisticLog: DailyActivityLog = {
+        id: existing?.id || `optimistic-${todayStr}`,
+        ...nextRow,
+      };
+
+      const optimisticMerged = [
+        optimisticLog,
+        ...activityLogs.filter((l) => !(l.user_id === userId && l.log_date === todayStr)),
+      ];
+      setActivityLogs(optimisticMerged);
+
       try {
-        const todayStr = new Date().toISOString().slice(0, 10);
-        const existing = activityLogs.find((l) => l.log_date === todayStr);
-
-        const nextRow = {
-          user_id: userId,
-          log_date: todayStr,
-          new_candidates_mapped: existing?.new_candidates_mapped ?? 0,
-          outreach_sent: existing?.outreach_sent ?? 0,
-          responses_received: existing?.responses_received ?? 0,
-          screens_completed: existing?.screens_completed ?? 0,
-          bd_calls_made: existing?.bd_calls_made ?? 0,
-          terms_agreed: existing?.terms_agreed ?? 0,
-        };
-        nextRow[field] = (nextRow[field] || 0) + 1;
-
         const { data, error } = await supabase
           .from('daily_activity_logs')
           .upsert(nextRow, { onConflict: 'user_id,log_date' })
@@ -926,22 +1203,90 @@ export function useExpertismData(session: Session) {
         const updatedLog = data as DailyActivityLog;
         const mergedLogs = [
           updatedLog,
-          ...activityLogs.filter((l) => l.log_date !== todayStr),
+          ...previousLogs.filter((l) => !(l.user_id === userId && l.log_date === todayStr)),
         ];
         setActivityLogs(mergedLogs);
         await computeAndSaveTelemetry(mergedLogs, submissions, jobs);
-        addToast('success', '+1 Logged', `Updated ${field.replace(/_/g, ' ')} for ${todayStr}.`);
+        addToast(
+          'success',
+          '+1 Activity Logged',
+          `Updated ${field.replace(/_/g, ' ')} (${updatedLog[field]} today).`
+        );
         return true;
       } catch (err) {
+        // Automatic rollback on failure
+        setActivityLogs(previousLogs);
         addToast(
           'error',
-          'Failed to log daily KPI',
+          'Failed to log daily activity — Rolled Back',
           err instanceof Error ? err.message : 'Unknown error'
         );
         return false;
       }
     },
     [userId, activityLogs, submissions, jobs, computeAndSaveTelemetry, addToast]
+  );
+
+  // Table 9: Enqueue & Update Raw Ingestion Queue
+  const enqueueRawIngestion = useCallback(
+    async (
+      sourceEngine: RawIngestionQueueItem['source_engine'],
+      rawPayload: Record<string, unknown>
+    ) => {
+      try {
+        const { error } = await supabase.from('raw_ingestion_queue').insert({
+          source_engine: sourceEngine,
+          raw_payload: rawPayload,
+          status: 'PENDING',
+        });
+        if (error) throw error;
+        await fetchIngestionQueue();
+        addToast(
+          'success',
+          'Payload Staged in Ingestion Queue',
+          `${sourceEngine} queued as PENDING.`
+        );
+        return true;
+      } catch (err) {
+        addToast(
+          'error',
+          'Failed to stage raw payload',
+          err instanceof Error ? err.message : 'Unknown error'
+        );
+        return false;
+      }
+    },
+    [fetchIngestionQueue, addToast]
+  );
+
+  const updateIngestionStatus = useCallback(
+    async (
+      id: string,
+      status: RawIngestionQueueItem['status'],
+      errorMessage?: string | null
+    ) => {
+      try {
+        const { error } = await supabase
+          .from('raw_ingestion_queue')
+          .update({
+            status,
+            error_message: errorMessage ?? null,
+          })
+          .eq('id', id);
+        if (error) throw error;
+        await fetchIngestionQueue();
+        addToast('info', 'Ingestion Item Updated', `Status set to ${status}.`);
+        return true;
+      } catch (err) {
+        addToast(
+          'error',
+          'Failed to update ingestion status',
+          err instanceof Error ? err.message : 'Unknown error'
+        );
+        return false;
+      }
+    },
+    [fetchIngestionQueue, addToast]
   );
 
   // --------------------------------------------------------------------------
@@ -969,10 +1314,16 @@ export function useExpertismData(session: Session) {
     const breached = new Map<string, number>();
     const nowMs = Date.now();
     for (const sub of submissions) {
-      if (sub.stage === 'CV_SUBMITTED' && sub.t1_cv_submitted_at && !sub.t2_client_feedback_at) {
-        const elapsedHours = (nowMs - Date.parse(sub.t1_cv_submitted_at)) / 3600000;
-        if (elapsedHours > 48) {
-          breached.set(sub.id, Math.round(elapsedHours));
+      const awaitingFeedback =
+        sub.stage === 'CV_SUBMITTED' ||
+        (!sub.t2_client_feedback_at &&
+          !['MAPPED', 'OUTREACH_SENT', 'SCREENED', 'REJECTED', 'WITHDRAWN', 'PLACED'].includes(
+            sub.stage
+          ));
+      if (awaitingFeedback && sub.t1_cv_submitted_at && !sub.t2_client_feedback_at) {
+        const elapsedMs = nowMs - new Date(sub.t1_cv_submitted_at).getTime();
+        if (elapsedMs > 48 * 3600 * 1000) {
+          breached.set(sub.id, Math.round(elapsedMs / 3600000));
         }
       }
     }
@@ -981,16 +1332,18 @@ export function useExpertismData(session: Session) {
 
   const todayActivityLog = useMemo(() => {
     const todayStr = new Date().toISOString().slice(0, 10);
-    return activityLogs.find((l) => l.log_date === todayStr) || null;
-  }, [activityLogs]);
+    return activityLogs.find((l) => l.user_id === userId && l.log_date === todayStr) || null;
+  }, [activityLogs, userId]);
 
   const latestTelemetry = telemetryLogs[0] || null;
 
   return {
-    // Notifications
-    toasts,
+    // RBAC & Admin State
+    isAdmin,
+    userProfile,
+
+    // Notifications (Sonner)
     addToast,
-    dismissToast,
 
     // Realtime
     realtimeStatus,
@@ -1011,6 +1364,8 @@ export function useExpertismData(session: Session) {
     todayActivityLog,
     telemetryLogs,
     latestTelemetry,
+    gdprSuppressionList,
+    ingestionQueue,
 
     // Derived alerts
     activeOverlapMap,
@@ -1024,6 +1379,8 @@ export function useExpertismData(session: Session) {
     loadingSubmissions,
     loadingActivity,
     loadingTelemetry,
+    loadingSuppression,
+    loadingIngestionQueue,
 
     // Refreshers
     fetchBenchmarks,
@@ -1033,6 +1390,8 @@ export function useExpertismData(session: Session) {
     fetchSubmissions,
     fetchActivityLogs,
     fetchTelemetryLogs,
+    fetchGdprSuppressionList,
+    fetchIngestionQueue,
 
     // Mutations
     saveJobWithCalibration,
@@ -1045,5 +1404,7 @@ export function useExpertismData(session: Session) {
     moveSubmissionStage,
     incrementActivityCounter,
     computeAndSaveTelemetry,
+    enqueueRawIngestion,
+    updateIngestionStatus,
   };
 }

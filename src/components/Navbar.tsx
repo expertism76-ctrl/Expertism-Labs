@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   BarChart3,
   Users,
@@ -10,6 +11,8 @@ import {
   Menu,
   X,
   Radio,
+  Plug,
+  ShieldCheck,
 } from 'lucide-react';
 
 export type ExpertismModuleTab =
@@ -17,12 +20,14 @@ export type ExpertismModuleTab =
   | 'talent-graph'
   | 'bd-leads'
   | 'pipeline'
-  | 'telemetry';
+  | 'telemetry'
+  | 'data-connectors';
 
 interface NavbarProps {
   activeTab: ExpertismModuleTab;
   setActiveTab: (tab: ExpertismModuleTab) => void;
   userEmail: string;
+  isAdmin?: boolean;
   onSignOut: () => Promise<void>;
   realtimeStatus: 'CONNECTING' | 'SUBSCRIBED' | 'ERROR';
   alertCount: number;
@@ -32,6 +37,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
   userEmail,
+  isAdmin = false,
   onSignOut,
   realtimeStatus,
   alertCount,
@@ -40,6 +46,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const tabs: Array<{
     id: ExpertismModuleTab;
+    path: string;
     label: string;
     subtitle: string;
     icon: React.ComponentType<{ className?: string }>;
@@ -47,34 +54,46 @@ export const Navbar: React.FC<NavbarProps> = ({
   }> = [
     {
       id: 'market-jobs',
-      label: 'Market Intel & Jobs',
+      path: '/market-jobs',
+      label: 'Market & Jobs',
       subtitle: 'GBP Benchmarks & Briefs',
       icon: BarChart3,
     },
     {
       id: 'talent-graph',
-      label: 'UK Talent Graph',
+      path: '/talent-graph',
+      label: 'Talent Graph',
       subtitle: 'Golden Records & GDPR',
       icon: Users,
     },
     {
       id: 'bd-leads',
+      path: '/bd-leads',
       label: 'BD Leads',
       subtitle: 'Signals & Non-Poach',
       icon: Building2,
     },
     {
       id: 'pipeline',
-      label: 'Pipeline & Overlaps',
+      path: '/pipeline',
+      label: 'Pipeline',
       subtitle: '48h SLAs & Competing Bids',
       icon: GitPullRequest,
       badge: alertCount > 0 ? alertCount : undefined,
     },
     {
       id: 'telemetry',
-      label: 'KPI & Telemetry',
+      path: '/telemetry',
+      label: 'Telemetry',
       subtitle: 'Daily Logs & 30d GBP',
       icon: Activity,
+    },
+    {
+      id: 'data-connectors',
+      path: '/connectors',
+      label: 'Data Connectors',
+      subtitle: 'APIs & Ingestion Queue',
+      icon: Plug,
     },
   ];
 
@@ -108,23 +127,24 @@ export const Navbar: React.FC<NavbarProps> = ({
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
-              <button
+              <Link
                 key={tab.id}
+                to={tab.path}
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-2 text-left relative ${
+                className={`px-2.5 py-1.5 rounded-xl transition-all flex items-center gap-1.5 text-left relative whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-slate-800 text-white border border-slate-700 shadow'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
                 }`}
               >
-                <Icon className={`w-3.5 h-3.5 ${active ? 'text-emerald-400' : 'text-slate-400'}`} />
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-emerald-400' : 'text-slate-400'}`} />
                 <span className="text-xs font-bold whitespace-nowrap">{tab.label}</span>
                 {tab.badge !== undefined && (
                   <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
                     {tab.badge}
                   </span>
                 )}
-              </button>
+              </Link>
             );
           })}
         </nav>
@@ -144,6 +164,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             <Radio className="w-3 h-3" />
             <span>{realtimeStatus === 'SUBSCRIBED' ? 'REALTIME' : realtimeStatus}</span>
           </div>
+
+          {isAdmin && (
+            <div
+              className="px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-mono font-bold flex items-center gap-1 whitespace-nowrap"
+              title="Full Admin RLS & Workspace Privileges Active"
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              <span>
+                ADMIN<span className="hidden xl:inline"> • FULL PRIVILEGES</span>
+              </span>
+            </div>
+          )}
 
           <div className="text-[11px] text-slate-400 font-mono max-w-[160px] truncate">
             {userEmail}
@@ -175,8 +207,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
-              <button
+              <Link
                 key={tab.id}
+                to={tab.path}
                 onClick={() => {
                   setActiveTab(tab.id);
                   setMobileMenuOpen(false);
@@ -199,15 +232,22 @@ export const Navbar: React.FC<NavbarProps> = ({
                     {tab.badge}
                   </span>
                 )}
-              </button>
+              </Link>
             );
           })}
 
-          <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-slate-400 font-mono truncate">{userEmail}</span>
+          <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              {isAdmin && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] font-mono font-bold shrink-0">
+                  ADMIN • FULL
+                </span>
+              )}
+              <span className="text-slate-400 font-mono truncate">{userEmail}</span>
+            </div>
             <button
               onClick={onSignOut}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 font-semibold flex items-center gap-1.5"
+              className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 font-semibold flex items-center gap-1.5 shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign Out</span>

@@ -1,7 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Session } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
-import { ShieldCheck, Sparkles, Lock, Mail, KeyRound, AlertTriangle, Loader2 } from 'lucide-react';
+import {
+  ShieldCheck,
+  Sparkles,
+  Lock,
+  Mail,
+  KeyRound,
+  AlertTriangle,
+  Loader2,
+  Shield,
+} from 'lucide-react';
 
 interface AuthGateProps {
   children: (session: Session, onSignOut: () => Promise<void>) => React.ReactNode;
@@ -11,7 +20,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
 
-  const [authMode, setAuthMode] = useState<'signin' | 'signup' | 'magic'>('signin');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup' | 'magic' | 'admin'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -60,21 +69,51 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
     setSubmitting(true);
 
     try {
+      const normalizedEmail = email.trim();
+
       if (authMode === 'magic') {
         const { error } = await supabase.auth.signInWithOtp({
-          email,
+          email: normalizedEmail,
           options: { emailRedirectTo: window.location.origin },
         });
         if (error) throw error;
         setAuthInfo('Magic sign-in link sent. Check your inbox to open an authenticated RLS session.');
       } else if (authMode === 'signup') {
-        const { data, error } = await supabase.auth.signUp({ email, password });
+        const { data, error } = await supabase.auth.signUp({ email: normalizedEmail, password });
         if (error) throw error;
         if (!data.session) {
           setAuthInfo('Account created. Verify your email (if required by Supabase Auth) and sign in.');
         }
+      } else if (authMode === 'admin') {
+        const firstAttempt = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password,
+        });
+
+        if (!firstAttempt.error) {
+          return;
+        }
+
+        const provRes = await fetch('/api/auth/admin-provision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: normalizedEmail, password }),
+        });
+        const provBody = (await provRes.json().catch(() => ({}))) as { error?: string };
+        if (!provRes.ok) {
+          throw new Error(provBody.error || firstAttempt.error.message);
+        }
+
+        const retryAttempt = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password,
+        });
+        if (retryAttempt.error) throw retryAttempt.error;
       } else {
-        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        const { error } = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password,
+        });
         if (error) throw error;
       }
     } catch (err) {
@@ -117,16 +156,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
           </div>
 
           <p className="text-xs text-slate-300 leading-relaxed">
-            All mock datasets have been purged. To authenticate against the 9 RLS-protected PostgreSQL tables, configure your Supabase project variables in your runtime environment:
+            All mock datasets have been purged. To authenticate against the 9 RLS-protected PostgreSQL tables and enable full-privilege Admin testing, configure your Supabase project variables in your runtime environment:
           </p>
 
           <div className="rounded-2xl bg-slate-950 border border-slate-800 p-4 font-mono text-[11px] text-emerald-300 space-y-1.5">
-            <div>VITE_SUPABASE_URL="https://your-project.supabase.co"</div>
-            <div>VITE_SUPABASE_ANON_KEY="your-anon-key"</div>
+            <div>VITE_SUPABASE_URL=&quot;https://your-project.supabase.co&quot;</div>
+            <div>VITE_SUPABASE_ANON_KEY=&quot;your-anon-key&quot;</div>
+            <div>SUPABASE_SERVICE_ROLE_KEY=&quot;your-service-role-key&quot;</div>
+            <div>ADMIN_TEST_EMAIL=&quot;admin@example.com&quot;</div>
+            <div>ADMIN_TEST_PASSWORD=&quot;your-test-password&quot;</div>
           </div>
 
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            Apply <code className="text-emerald-400">supabase/migrations/001_expertism_production_schema.sql</code> in the Supabase SQL Editor, then add the variables above in AI Studio Settings / Environment Secrets and reload.
+            Apply <code className="text-emerald-400">supabase/migrations/001_expertism_production_schema.sql</code> and{' '}
+            <code className="text-emerald-400">003_admin_privileges.sql</code> in the Supabase SQL Editor, then run{' '}
+            <code className="text-emerald-400">npx tsx scripts/provision-admin.ts</code> or sign in via the Admin tab once secrets are added.
           </p>
         </div>
       </div>
@@ -166,7 +210,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
           </div>
 
           {/* Auth Mode Tabs */}
-          <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs font-semibold">
+          <div className="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs font-semibold">
             <button
               type="button"
               onClick={() => { setAuthMode('signin'); setAuthError(null); setAuthInfo(null); }}
@@ -192,14 +236,33 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
                 authMode === 'magic' ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
               }`}
             >
-              Magic Link
+              Magic
+            </button>
+            <button
+              type="button"
+              onClick={() => { setAuthMode('admin'); setAuthError(null); setAuthInfo(null); }}
+              className={`py-2 rounded-lg transition-colors flex items-center justify-center gap-1 ${
+                authMode === 'admin' ? 'bg-amber-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Shield className="w-3 h-3" />
+              <span>Admin</span>
             </button>
           </div>
+
+          {authMode === 'admin' && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] leading-relaxed">
+              <span className="font-bold text-amber-300 block mb-0.5">
+                Admin Full-Privilege Sign-On
+              </span>
+              Signs into Supabase Auth with elevated <code className="text-amber-300">ADMIN</code> RLS privileges across all 9 workspace tables. If the test admin user is not yet provisioned, it automatically verifies against server <code className="text-amber-300">ADMIN_TEST_*</code> secrets and provisions the confirmed account.
+            </div>
+          )}
 
           <form onSubmit={handleAuthSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Work Email
+                {authMode === 'admin' ? 'Admin Email' : 'Work Email'}
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -249,7 +312,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-emerald-500/20 transition-all flex items-center justify-center gap-2"
+              className={`w-full py-3 rounded-xl font-bold text-xs shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-60 text-slate-950 ${
+                authMode === 'admin'
+                  ? 'bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 shadow-amber-500/20'
+                  : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 shadow-emerald-500/20'
+              }`}
             >
               {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>
@@ -257,6 +324,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
                   ? 'Send Magic Link'
                   : authMode === 'signup'
                   ? 'Create Recruiter Account'
+                  : authMode === 'admin'
+                  ? 'Sign In as Full-Privilege Admin'
                   : 'Sign In to Workspace'}
               </span>
             </button>

@@ -21,12 +21,22 @@ import {
   UK_REGIONAL_CLUSTERS,
   UkRtwConfidence,
   OutreachTier,
+  GdprSuppressionEntry,
 } from '../types/database';
 import { CreateCandidateInput } from '../hooks/useExpertismData';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
 
 interface TalentGraphModuleProps {
   candidates: UkTalentGoldenRecord[];
   jobs: JobWithRelations[];
+  gdprSuppressionList: GdprSuppressionEntry[];
   loading: boolean;
   filter: TalentFilter;
   setFilter: React.Dispatch<React.SetStateAction<TalentFilter>>;
@@ -36,10 +46,12 @@ interface TalentGraphModuleProps {
 }
 
 const POPULAR_UK_LANGUAGES = ['TypeScript', 'Python', 'Go', 'Rust', 'Java', 'C#', 'Scala', 'C++'];
+const DEFAULT_GDPR_REASON = 'Candidate requested removal / Right to be forgotten';
 
 export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
   candidates,
   jobs,
+  gdprSuppressionList,
   loading,
   filter,
   setFilter,
@@ -47,10 +59,16 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
   onMapToJob,
   onCreateCandidate,
 }) => {
-  const [selectedCandidate, setSelectedCandidate] = useState<UkTalentGoldenRecord | null>(null);
+  const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [suppressingId, setSuppressingId] = useState<string | null>(null);
   const [mappingBusy, setMappingBusy] = useState(false);
+  const [isSuppressionModalOpen, setIsSuppressionModalOpen] = useState(false);
+
+  // Two-step GDPR Confirmation Dialog state
+  const [confirmSuppressCandidate, setConfirmSuppressCandidate] =
+    useState<UkTalentGoldenRecord | null>(null);
+  const [suppressReason, setSuppressReason] = useState(DEFAULT_GDPR_REASON);
 
   // Add Candidate modal
   const [isAddOpen, setIsAddOpen] = useState(false);
@@ -71,6 +89,15 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
   const [sourceUrl, setSourceUrl] = useState('');
   const [personalizedHook, setPersonalizedHook] = useState('');
 
+  // Keep drawer synchronized with live candidate state (optimistic updates + realtime)
+  const selectedCandidate = selectedCandidateId
+    ? candidates.find((c) => c.candidate_golden_id === selectedCandidateId) || null
+    : null;
+
+  const suppressedHashSet = new Set(
+    gdprSuppressionList.map((entry) => entry.email_or_profile_sha256.toLowerCase())
+  );
+
   const toggleLanguageFilter = (lang: string) => {
     setFilter((prev) => ({
       ...prev,
@@ -80,21 +107,33 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
     }));
   };
 
-  const handleSuppress = async (candidate: UkTalentGoldenRecord) => {
-    setSuppressingId(candidate.candidate_golden_id);
-    const ok = await onSuppressGdpr(candidate, 'UK_GDPR_ART_21_OPT_OUT');
+  const openSuppressConfirm = (candidate: UkTalentGoldenRecord) => {
+    setSuppressReason(DEFAULT_GDPR_REASON);
+    setConfirmSuppressCandidate(candidate);
+  };
+
+  const handleConfirmSuppress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmSuppressCandidate) return;
+    setSuppressingId(confirmSuppressCandidate.candidate_golden_id);
+    const ok = await onSuppressGdpr(
+      confirmSuppressCandidate,
+      suppressReason.trim() || DEFAULT_GDPR_REASON
+    );
     setSuppressingId(null);
-    if (ok && selectedCandidate?.candidate_golden_id === candidate.candidate_golden_id) {
-      setSelectedCandidate({
-        ...candidate,
-        do_not_contact: true,
-        block_reason: 'UK_GDPR_ART_21_OPT_OUT',
-      });
+    if (ok) {
+      setConfirmSuppressCandidate(null);
     }
   };
 
   const handleMapToJob = async () => {
-    if (!selectedCandidate || selectedCandidate.do_not_contact) return;
+    if (
+      !selectedCandidate ||
+      selectedCandidate.do_not_contact ||
+      suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase())
+    ) {
+      return;
+    }
     const targetJob = selectedJobId || jobs.find((j) => j.status === 'OPEN')?.id;
     if (!targetJob) return;
     setMappingBusy(true);
@@ -115,8 +154,14 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
       current_employer: currentEmployer,
       current_employer_domain: employerDomain,
       estimated_seniority: seniority,
-      primary_languages: languagesStr.split(',').map((s) => s.trim()).filter(Boolean),
-      frameworks_and_cloud: frameworksStr.split(',').map((s) => s.trim()).filter(Boolean),
+      primary_languages: languagesStr
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      frameworks_and_cloud: frameworksStr
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
       flight_risk_score: Number(flightRiskScore),
       triggered_signals: ['MANUAL_VERIFICATION'],
       outreach_tier: outreachTier,
@@ -152,24 +197,39 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
             Deduplicated UK Engineering Graph (GIN-Indexed)
           </h1>
           <p className="text-xs sm:text-sm text-slate-400">
-            Server-side Supabase filtering via GIN array containment on <code className="text-emerald-400">primary_languages</code>, UK cluster, flight risk, and automatic non-poach / UK GDPR Art 6(1)(f) suppression locks.
+            Server-side Supabase filtering via GIN array containment on{' '}
+            <code className="text-emerald-400">primary_languages</code>, UK cluster, flight risk, and automatic non-poach / UK GDPR Art 6(1)(f) suppression locks.
           </p>
         </div>
 
-        <button
-          onClick={() => setIsAddOpen(true)}
-          className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 text-xs font-bold shadow-lg shadow-emerald-500/20 flex items-center gap-2 shrink-0"
-        >
-          <PlusCircle className="w-4 h-4 stroke-[2.5]" />
-          <span>Add Verified UK Engineer</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsSuppressionModalOpen(true)}
+            className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-2 transition-colors"
+          >
+            <ShieldAlert className="w-4 h-4 text-rose-400" />
+            <span>GDPR Registry ({gdprSuppressionList.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsAddOpen(true)}
+            className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 text-xs font-bold shadow-lg shadow-emerald-500/20 flex items-center gap-2"
+          >
+            <PlusCircle className="w-4 h-4 stroke-[2.5]" />
+            <span>Add Verified UK Engineer</span>
+          </button>
+        </div>
       </section>
 
       {/* Server-side Filter Panel */}
       <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-4 text-xs">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold text-slate-400 mb-1">Search Name / Title / Employer</label>
+            <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+              Search Name / Title / Employer
+            </label>
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -183,7 +243,9 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold text-slate-400 mb-1">Region Cluster (.eq)</label>
+            <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+              Region Cluster (.eq)
+            </label>
             <select
               value={filter.region_cluster}
               onChange={(e) => setFilter((f) => ({ ...f, region_cluster: e.target.value }))}
@@ -237,6 +299,7 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
             return (
               <button
                 key={lang}
+                type="button"
                 onClick={() => toggleLanguageFilter(lang)}
                 className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-semibold border transition-colors ${
                   active
@@ -250,6 +313,7 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
           })}
           {filter.languages.length > 0 && (
             <button
+              type="button"
               onClick={() => setFilter((f) => ({ ...f, languages: [] }))}
               className="text-[11px] text-emerald-400 hover:underline ml-auto"
             >
@@ -273,6 +337,7 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
             Add a verified UK engineer or relax your language / flight-risk / contactable filters.
           </p>
           <button
+            type="button"
             onClick={() => setIsAddOpen(true)}
             className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400"
           >
@@ -282,11 +347,12 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {candidates.map((cand) => {
-            const locked = cand.do_not_contact;
+            const locked =
+              cand.do_not_contact || suppressedHashSet.has(cand.candidate_golden_id.toLowerCase());
             return (
               <div
                 key={cand.candidate_golden_id}
-                onClick={() => setSelectedCandidate(cand)}
+                onClick={() => setSelectedCandidateId(cand.candidate_golden_id)}
                 className={`rounded-2xl border p-5 space-y-3.5 cursor-pointer transition-all ${
                   locked
                     ? 'bg-slate-950/90 border-rose-500/40 opacity-85 hover:border-rose-400'
@@ -300,7 +366,7 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
                       {locked ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[10px] font-mono font-bold">
                           <Lock className="w-3 h-3" />
-                          <span>LOCKED: {cand.block_reason || 'DO_NOT_CONTACT'}</span>
+                          <span>LOCKED: {cand.block_reason || 'GDPR_SUPPRESSED'}</span>
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-mono font-bold">
@@ -355,10 +421,11 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
                   </span>
 
                   <button
+                    type="button"
                     disabled={locked}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedCandidate(cand);
+                      setSelectedCandidateId(cand.candidate_golden_id);
                     }}
                     className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition-colors ${
                       locked
@@ -378,17 +445,24 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
 
       {/* Candidate Dossier Slide-Over Drawer */}
       {selectedCandidate && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-sm">
-          <div className="w-full max-w-lg bg-slate-900 border-l border-slate-800 h-full overflow-y-auto p-6 sm:p-7 space-y-6 shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-sm"
+          onClick={() => setSelectedCandidateId(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg bg-slate-900 border-l border-slate-800 h-full overflow-y-auto p-6 sm:p-7 space-y-6 shadow-2xl"
+          >
             <div className="flex items-start justify-between border-b border-slate-800 pb-4">
               <div>
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
                     {selectedCandidate.candidate_golden_id.slice(0, 16)}...
                   </span>
-                  {selectedCandidate.do_not_contact && (
+                  {(selectedCandidate.do_not_contact ||
+                    suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase())) && (
                     <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300">
-                      {selectedCandidate.block_reason || 'DO_NOT_CONTACT'}
+                      {selectedCandidate.block_reason || 'GDPR_SUPPRESSED'}
                     </span>
                   )}
                 </div>
@@ -399,20 +473,26 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
                 </p>
               </div>
               <button
-                onClick={() => setSelectedCandidate(null)}
+                type="button"
+                onClick={() => setSelectedCandidateId(null)}
                 className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {selectedCandidate.do_not_contact && (
+            {(selectedCandidate.do_not_contact ||
+              suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase())) && (
               <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/40 flex items-start gap-3 text-xs text-rose-200">
                 <Lock className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-bold">Candidate Locked — Outreach Disabled</p>
+                  <p className="font-bold">Candidate Locked — Outreach &amp; Mapping Disabled</p>
                   <p className="text-[11px] opacity-85 mt-0.5">
-                    Block reason: <code className="font-mono">{selectedCandidate.block_reason || 'DO_NOT_CONTACT'}</code>. All outreach and job submission actions are disabled.
+                    Block reason:{' '}
+                    <code className="font-mono">
+                      {selectedCandidate.block_reason || 'GDPR_SUPPRESSED'}
+                    </code>
+                    . All outreach and job submission actions are disabled across Expertism.
                   </p>
                 </div>
               </div>
@@ -427,7 +507,9 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
               </div>
               <div>
                 <span className="text-slate-500 block text-[10px]">Flight Risk Score</span>
-                <span className="text-emerald-400 font-bold">{selectedCandidate.flight_risk_score ?? 'N/A'}%</span>
+                <span className="text-emerald-400 font-bold">
+                  {selectedCandidate.flight_risk_score ?? 'N/A'}%
+                </span>
               </div>
               <div>
                 <span className="text-slate-500 block text-[10px]">Seniority / Tenure</span>
@@ -437,7 +519,9 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
               </div>
               <div>
                 <span className="text-slate-500 block text-[10px]">UK RTW Confidence</span>
-                <span className="text-teal-300 font-bold">{selectedCandidate.uk_rtw_confidence || 'UNKNOWN'}</span>
+                <span className="text-teal-300 font-bold">
+                  {selectedCandidate.uk_rtw_confidence || 'UNKNOWN'}
+                </span>
               </div>
             </div>
 
@@ -454,7 +538,7 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
             <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2 text-[11px]">
               <div className="flex items-center gap-1.5 text-emerald-400 font-bold">
                 <ShieldCheck className="w-4 h-4" />
-                <span>UK GDPR & PECR Audit Trail</span>
+                <span>UK GDPR &amp; PECR Audit Trail</span>
               </div>
               <p className="text-slate-300 font-mono">{selectedCandidate.gdpr_lawful_basis}</p>
               <p className="text-slate-500 font-mono">
@@ -481,7 +565,11 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
               <label className="block font-bold text-white">Submit / Map to Active Job Brief</label>
               <div className="flex gap-2">
                 <select
-                  disabled={selectedCandidate.do_not_contact || openJobs.length === 0}
+                  disabled={
+                    selectedCandidate.do_not_contact ||
+                    suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase()) ||
+                    openJobs.length === 0
+                  }
                   value={selectedJobId || openJobs[0]?.id || ''}
                   onChange={(e) => setSelectedJobId(e.target.value)}
                   className="flex-1 bg-slate-900 text-slate-200 px-3 py-2 rounded-xl border border-slate-800 disabled:opacity-50"
@@ -497,9 +585,15 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
                   )}
                 </select>
                 <button
-                  disabled={selectedCandidate.do_not_contact || openJobs.length === 0 || mappingBusy}
+                  type="button"
+                  disabled={
+                    selectedCandidate.do_not_contact ||
+                    suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase()) ||
+                    openJobs.length === 0 ||
+                    mappingBusy
+                  }
                   onClick={handleMapToJob}
-                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-slate-950 font-bold flex items-center gap-1.5"
                 >
                   {mappingBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Map to Job</span>
@@ -507,15 +601,17 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
               </div>
             </div>
 
-            {/* One-Click UK GDPR Opt-Out / Suppress */}
+            {/* Prominent UK GDPR Opt-Out / Suppress Button */}
             <div className="pt-2 border-t border-slate-800">
               <button
+                type="button"
                 disabled={
                   selectedCandidate.do_not_contact ||
+                  suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase()) ||
                   suppressingId === selectedCandidate.candidate_golden_id
                 }
-                onClick={() => handleSuppress(selectedCandidate)}
-                className="w-full py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 text-rose-300 border border-rose-500/40 font-bold text-xs flex items-center justify-center gap-2 transition-colors"
+                onClick={() => openSuppressConfirm(selectedCandidate)}
+                className="w-full py-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 disabled:cursor-not-allowed text-rose-300 border border-rose-500/40 font-bold text-xs flex items-center justify-center gap-2 transition-colors"
               >
                 {suppressingId === selectedCandidate.candidate_golden_id ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -523,9 +619,10 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
                   <ShieldAlert className="w-4 h-4" />
                 )}
                 <span>
-                  {selectedCandidate.do_not_contact
-                    ? 'Already Suppressed / Locked'
-                    : 'UK GDPR Opt-Out / Suppress (Permanent Hash)'}
+                  {selectedCandidate.do_not_contact ||
+                  suppressedHashSet.has(selectedCandidate.candidate_golden_id.toLowerCase())
+                    ? 'Permanently Suppressed (GDPR_SUPPRESSED)'
+                    : 'UK GDPR Opt-Out / Suppress'}
                 </span>
               </button>
             </div>
@@ -533,216 +630,323 @@ export const TalentGraphModule: React.FC<TalentGraphModuleProps> = ({
         </div>
       )}
 
-      {/* Add Candidate Modal */}
-      {isAddOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-xl w-full p-6 sm:p-8 space-y-4 shadow-2xl my-8 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-lg font-bold text-white">Add Verified UK Engineer</h3>
-              <button onClick={() => setIsAddOpen(false)} className="p-1 text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
+      {/* UK GDPR Opt-Out Confirmation Dialog */}
+      <Dialog
+        open={Boolean(confirmSuppressCandidate)}
+        onOpenChange={(open) => {
+          if (!open) setConfirmSuppressCandidate(null);
+        }}
+      >
+        <DialogContent className="text-xs" onClose={() => setConfirmSuppressCandidate(null)}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-rose-300">
+              <ShieldAlert className="w-5 h-5 text-rose-400" />
+              <span>Confirm UK GDPR Right to Erasure / Opt-Out</span>
+            </DialogTitle>
+            <DialogDescription>
+              This executes a permanent two-step suppression for{' '}
+              <strong className="text-white">{confirmSuppressCandidate?.full_name}</strong>: inserting their SHA-256 hash into{' '}
+              <code className="text-rose-300">gdpr_suppression_list</code> and locking{' '}
+              <code className="text-rose-300">uk_talent_golden_records</code> (<code className="text-rose-300">do_not_contact = true</code>, <code className="text-rose-300">block_reason = &apos;GDPR_SUPPRESSED&apos;</code>).
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleConfirmSuppress} className="space-y-4">
+            <div>
+              <label className="block font-semibold text-slate-300 mb-1">
+                Suppression Audit Reason
+              </label>
+              <input
+                type="text"
+                required
+                value={suppressReason}
+                onChange={(e) => setSuppressReason(e.target.value)}
+                className="w-full bg-slate-950 text-white px-3 py-2.5 rounded-xl border border-slate-800 focus:outline-none focus:border-rose-500"
+              />
             </div>
 
-            <form onSubmit={handleCreateSubmit} className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Full Name</label>
-                  <input
-                    type="text"
-                    required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Oliver Bennett"
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">LinkedIn Slug or Email (SHA-256 Key)</label>
-                  <input
-                    type="text"
-                    required
-                    value={linkedinOrEmail}
-                    onChange={(e) => setLinkedinOrEmail(e.target.value)}
-                    placeholder="in/oliver-bennett-uk"
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-              </div>
+            <DialogFooter>
+              <button
+                type="button"
+                onClick={() => setConfirmSuppressCandidate(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  confirmSuppressCandidate
+                    ? suppressingId === confirmSuppressCandidate.candidate_golden_id
+                    : false
+                }
+                className="px-5 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold flex items-center gap-2"
+              >
+                {confirmSuppressCandidate &&
+                  suppressingId === confirmSuppressCandidate.candidate_golden_id && (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  )}
+                <span>Confirm Permanent Suppression</span>
+              </button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Current Title</label>
-                  <input
-                    type="text"
-                    required
-                    value={currentTitle}
-                    onChange={(e) => setCurrentTitle(e.target.value)}
-                    placeholder="Principal Rust Engineer"
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Current Employer</label>
-                  <input
-                    type="text"
-                    required
-                    value={currentEmployer}
-                    onChange={(e) => setCurrentEmployer(e.target.value)}
-                    placeholder="Monzo Bank"
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Employer Domain</label>
-                  <input
-                    type="text"
-                    required
-                    value={employerDomain}
-                    onChange={(e) => setEmployerDomain(e.target.value)}
-                    placeholder="monzo.com"
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-              </div>
+      {/* Add Candidate Dialog */}
+      <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
+        <DialogContent className="max-w-xl text-xs" onClose={() => setIsAddOpen(false)}>
+          <DialogHeader>
+            <DialogTitle>Add Verified UK Engineer</DialogTitle>
+            <DialogDescription>
+              Deduplicates via deterministic SHA-256 hash and checks <code className="text-emerald-400">gdpr_suppression_list</code> before insertion.
+            </DialogDescription>
+          </DialogHeader>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">UK Region Cluster</label>
-                  <select
-                    value={regionCluster}
-                    onChange={(e) => setRegionCluster(e.target.value)}
-                    className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
-                  >
-                    {UK_REGIONAL_CLUSTERS.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">City</label>
-                  <input
-                    type="text"
-                    value={city}
-                    onChange={(e) => setCity(e.target.value)}
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">UK RTW Confidence</label>
-                  <select
-                    value={rtwConfidence}
-                    onChange={(e) => setRtwConfidence(e.target.value as UkRtwConfidence)}
-                    className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
-                  >
-                    <option value="HIGH">HIGH</option>
-                    <option value="MEDIUM">MEDIUM</option>
-                    <option value="UNKNOWN">UNKNOWN</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Primary Languages (comma-separated)</label>
-                  <input
-                    type="text"
-                    value={languagesStr}
-                    onChange={(e) => setLanguagesStr(e.target.value)}
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Frameworks & Cloud</label>
-                  <input
-                    type="text"
-                    value={frameworksStr}
-                    onChange={(e) => setFrameworksStr(e.target.value)}
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Seniority</label>
-                  <input
-                    type="text"
-                    value={seniority}
-                    onChange={(e) => setSeniority(e.target.value)}
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Flight Risk (0-100)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={flightRiskScore}
-                    onChange={(e) => setFlightRiskScore(Number(e.target.value))}
-                    className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-300 mb-1">Outreach Tier</label>
-                  <select
-                    value={outreachTier}
-                    onChange={(e) => setOutreachTier(e.target.value as OutreachTier)}
-                    className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
-                  >
-                    <option value="TIER_A_MANUAL_BESPOKE">TIER_A_MANUAL_BESPOKE</option>
-                    <option value="TIER_B_SEMI_AUTO">TIER_B_SEMI_AUTO</option>
-                    <option value="TIER_C_NURTURE">TIER_C_NURTURE</option>
-                  </select>
-                </div>
-              </div>
-
+          <form onSubmit={handleCreateSubmit} className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-semibold text-slate-300 mb-1">UK GDPR Source URL</label>
+                <label className="block font-semibold text-slate-300 mb-1">Full Name</label>
                 <input
-                  type="url"
+                  type="text"
                   required
-                  value={sourceUrl}
-                  onChange={(e) => setSourceUrl(e.target.value)}
-                  placeholder="https://github.com/..."
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="e.g. Oliver Bennett"
                   className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
                 />
               </div>
-
               <div>
-                <label className="block font-semibold text-slate-300 mb-1">Personalized Hook</label>
-                <textarea
-                  rows={2}
-                  value={personalizedHook}
-                  onChange={(e) => setPersonalizedHook(e.target.value)}
-                  className="w-full bg-slate-950 text-white p-2.5 rounded-xl border border-slate-800"
+                <label className="block font-semibold text-slate-300 mb-1">
+                  LinkedIn Slug or Email (SHA-256 Key)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={linkedinOrEmail}
+                  onChange={(e) => setLinkedinOrEmail(e.target.value)}
+                  placeholder="in/oliver-bennett-uk"
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
                 />
               </div>
+            </div>
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAddOpen(false)}
-                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={creating}
-                  className="px-5 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold flex items-center gap-2 disabled:opacity-60"
-                >
-                  {creating && <Loader2 className="w-4 h-4 animate-spin" />}
-                  <span>Save Golden Record</span>
-                </button>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Current Title</label>
+                <input
+                  type="text"
+                  required
+                  value={currentTitle}
+                  onChange={(e) => setCurrentTitle(e.target.value)}
+                  placeholder="Principal Rust Engineer"
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
               </div>
-            </form>
-          </div>
-        </div>
-      )}
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Current Employer</label>
+                <input
+                  type="text"
+                  required
+                  value={currentEmployer}
+                  onChange={(e) => setCurrentEmployer(e.target.value)}
+                  placeholder="Monzo Bank"
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Employer Domain</label>
+                <input
+                  type="text"
+                  required
+                  value={employerDomain}
+                  onChange={(e) => setEmployerDomain(e.target.value)}
+                  placeholder="monzo.com"
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">UK Region Cluster</label>
+                <select
+                  value={regionCluster}
+                  onChange={(e) => setRegionCluster(e.target.value)}
+                  className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
+                >
+                  {UK_REGIONAL_CLUSTERS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">City</label>
+                <input
+                  type="text"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">UK RTW Confidence</label>
+                <select
+                  value={rtwConfidence}
+                  onChange={(e) => setRtwConfidence(e.target.value as UkRtwConfidence)}
+                  className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
+                >
+                  <option value="HIGH">HIGH</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="UNKNOWN">UNKNOWN</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">
+                  Primary Languages (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={languagesStr}
+                  onChange={(e) => setLanguagesStr(e.target.value)}
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Frameworks &amp; Cloud</label>
+                <input
+                  type="text"
+                  value={frameworksStr}
+                  onChange={(e) => setFrameworksStr(e.target.value)}
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Seniority</label>
+                <input
+                  type="text"
+                  value={seniority}
+                  onChange={(e) => setSeniority(e.target.value)}
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Flight Risk (0-100)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={flightRiskScore}
+                  onChange={(e) => setFlightRiskScore(Number(e.target.value))}
+                  className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">Outreach Tier</label>
+                <select
+                  value={outreachTier}
+                  onChange={(e) => setOutreachTier(e.target.value as OutreachTier)}
+                  className="w-full bg-slate-950 text-slate-200 px-3 py-2 rounded-xl border border-slate-800"
+                >
+                  <option value="TIER_A_MANUAL_BESPOKE">TIER_A_MANUAL_BESPOKE</option>
+                  <option value="TIER_B_SEMI_AUTO">TIER_B_SEMI_AUTO</option>
+                  <option value="TIER_C_NURTURE">TIER_C_NURTURE</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-300 mb-1">UK GDPR Source URL</label>
+              <input
+                type="url"
+                required
+                value={sourceUrl}
+                onChange={(e) => setSourceUrl(e.target.value)}
+                placeholder="https://github.com/..."
+                className="w-full bg-slate-950 text-white px-3 py-2 rounded-xl border border-slate-800"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-300 mb-1">Personalized Hook</label>
+              <textarea
+                rows={2}
+                value={personalizedHook}
+                onChange={(e) => setPersonalizedHook(e.target.value)}
+                className="w-full bg-slate-950 text-white p-2.5 rounded-xl border border-slate-800"
+              />
+            </div>
+
+            <DialogFooter>
+              <button
+                type="button"
+                onClick={() => setIsAddOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creating}
+                className="px-5 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold flex items-center gap-2 disabled:opacity-60"
+              >
+                {creating && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Save Golden Record</span>
+              </button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* UK GDPR Suppression Registry Dialog */}
+      <Dialog open={isSuppressionModalOpen} onOpenChange={setIsSuppressionModalOpen}>
+        <DialogContent className="max-w-2xl text-xs" onClose={() => setIsSuppressionModalOpen(false)}>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldAlert className="w-5 h-5 text-rose-400" />
+              <span>Permanent UK GDPR Suppression Registry</span>
+            </DialogTitle>
+            <DialogDescription className="font-mono">
+              Table: gdpr_suppression_list (Never Purged — SHA-256 Opt-Out Hashes)
+            </DialogDescription>
+          </DialogHeader>
+
+          {gdprSuppressionList.length === 0 ? (
+            <div className="p-6 rounded-2xl bg-slate-950 border border-slate-800 text-center text-slate-400">
+              No suppressed SHA-256 hashes recorded yet.
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-96 overflow-y-auto">
+              {gdprSuppressionList.map((entry) => (
+                <div
+                  key={entry.email_or_profile_sha256}
+                  className="p-3 rounded-xl bg-slate-950 border border-rose-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <code className="text-[11px] text-rose-300 font-mono break-all block">
+                      {entry.email_or_profile_sha256}
+                    </code>
+                    <span className="text-[11px] text-slate-300 font-semibold block">
+                      Reason: {entry.suppression_reason}
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                    {new Date(entry.suppressed_at_utc).toLocaleString('en-GB')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
