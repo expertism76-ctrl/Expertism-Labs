@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Session } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import {
@@ -10,10 +10,45 @@ import {
   AlertTriangle,
   Loader2,
   Shield,
+  Copy,
+  Check,
+  RefreshCw,
+  Hash,
 } from 'lucide-react';
 
 interface AuthGateProps {
   children: (session: Session, onSignOut: () => Promise<void>) => React.ReactNode;
+}
+
+interface UrlAuthError {
+  code: string;
+  description: string;
+}
+
+function extractUrlAuthError(): UrlAuthError | null {
+  if (typeof window === 'undefined') return null;
+
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(hashRaw);
+  const queryParams = new URLSearchParams(window.location.search);
+
+  const error = hashParams.get('error') || queryParams.get('error');
+  const errorCode = hashParams.get('error_code') || queryParams.get('error_code');
+  const errorDescription =
+    hashParams.get('error_description') || queryParams.get('error_description');
+
+  if (!error && !errorCode && !errorDescription) {
+    return null;
+  }
+
+  return {
+    code: errorCode || error || 'auth_callback_error',
+    description: errorDescription
+      ? errorDescription.replace(/\+/g, ' ')
+      : 'Email verification link is invalid or has expired.',
+  };
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
@@ -23,9 +58,69 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
   const [authMode, setAuthMode] = useState<'signin' | 'signup' | 'magic' | 'admin'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [pendingOtpType, setPendingOtpType] = useState<'signup' | 'email' | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [callbackError, setCallbackError] = useState<UrlAuthError | null>(null);
+  const [runtimeAppUrl, setRuntimeAppUrl] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+
+  const effectiveRedirectUrl = useMemo(() => {
+    if (
+      runtimeAppUrl &&
+      currentOrigin.startsWith('http://localhost') &&
+      !runtimeAppUrl.startsWith('http://localhost')
+    ) {
+      return runtimeAppUrl;
+    }
+    return currentOrigin || runtimeAppUrl || '';
+  }, [currentOrigin, runtimeAppUrl]);
+
+  const redirectAllowlistUrls = useMemo(() => {
+    const urls = new Set<string>();
+    if (currentOrigin) {
+      urls.add(currentOrigin);
+      urls.add(`${currentOrigin}/**`);
+    }
+    if (runtimeAppUrl && runtimeAppUrl !== currentOrigin) {
+      urls.add(runtimeAppUrl);
+      urls.add(`${runtimeAppUrl}/**`);
+    }
+    return Array.from(urls);
+  }, [currentOrigin, runtimeAppUrl]);
+
+  useEffect(() => {
+    fetch('/api/auth/redirect-config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { app_url?: string | null } | null) => {
+        if (data?.app_url) {
+          setRuntimeAppUrl(data.app_url);
+        }
+      })
+      .catch(() => {
+        // Non-blocking hint lookup
+      });
+  }, []);
+
+  useEffect(() => {
+    const urlErr = extractUrlAuthError();
+    if (urlErr) {
+      setCallbackError(urlErr);
+      setAuthError(`${urlErr.description} (${urlErr.code})`);
+      if (urlErr.code === 'otp_expired') {
+        setPendingOtpType('email');
+      }
+      // Remove stale #error=... or ?error=... parameters from the address bar
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  }, []);
 
   useEffect(() => {
     if (!isSupabaseConfigured) {
@@ -53,6 +148,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (!mounted) return;
       setSession(nextSession);
+      if (nextSession) {
+        setCallbackError(null);
+        setPendingOtpType(null);
+        setAuthError(null);
+      }
       setLoadingSession(false);
     });
 
@@ -62,27 +162,54 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
     };
   }, []);
 
+  const handleCopyRedirectUrl = async (urlToCopy: string) => {
+    try {
+      await navigator.clipboard.writeText(urlToCopy);
+      setCopiedUrl(urlToCopy);
+      setTimeout(() => setCopiedUrl((prev) => (prev === urlToCopy ? null : prev)), 2000);
+    } catch {
+      // Clipboard fallback ignored
+    }
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthInfo(null);
+    setCallbackError(null);
     setSubmitting(true);
 
     try {
       const normalizedEmail = email.trim();
+      const redirectTarget = effectiveRedirectUrl || window.location.origin;
 
       if (authMode === 'magic') {
         const { error } = await supabase.auth.signInWithOtp({
           email: normalizedEmail,
-          options: { emailRedirectTo: window.location.origin },
+          options: {
+            emailRedirectTo: redirectTarget,
+            shouldCreateUser: true,
+          },
         });
         if (error) throw error;
-        setAuthInfo('Magic sign-in link sent. Check your inbox to open an authenticated RLS session.');
+        setPendingOtpType('email');
+        setAuthInfo(
+          `Magic link & OTP requested (redirect target: ${redirectTarget}). Check your inbox — you can click the link OR enter the 6-digit code below.`
+        );
       } else if (authMode === 'signup') {
-        const { data, error } = await supabase.auth.signUp({ email: normalizedEmail, password });
+        const { data, error } = await supabase.auth.signUp({
+          email: normalizedEmail,
+          password,
+          options: {
+            emailRedirectTo: redirectTarget,
+          },
+        });
         if (error) throw error;
         if (!data.session) {
-          setAuthInfo('Account created. Verify your email (if required by Supabase Auth) and sign in.');
+          setPendingOtpType('signup');
+          setAuthInfo(
+            `Account created for ${normalizedEmail}. Confirm via the email link (redirect target: ${redirectTarget}) or enter your 6-digit confirmation code below.`
+          );
         }
       } else if (authMode === 'admin') {
         const firstAttempt = await supabase.auth.signInWithPassword({
@@ -114,12 +241,100 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
           email: normalizedEmail,
           password,
         });
-        if (error) throw error;
+        if (error) {
+          if (error.message.toLowerCase().includes('email not confirmed')) {
+            setPendingOtpType('signup');
+          }
+          throw error;
+        }
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedEmail = email.trim();
+    const token = otpCode.trim();
+    if (!normalizedEmail || !token) {
+      setAuthError('Enter both your email address and the 6-digit verification code from your email.');
+      return;
+    }
+
+    setAuthError(null);
+    setAuthInfo(null);
+    setVerifyingOtp(true);
+
+    try {
+      const primaryType = pendingOtpType === 'signup' ? 'signup' : 'email';
+      const firstTry = await supabase.auth.verifyOtp({
+        email: normalizedEmail,
+        token,
+        type: primaryType,
+      });
+
+      if (firstTry.error) {
+        const fallbackType = primaryType === 'signup' ? 'email' : 'signup';
+        const secondTry = await supabase.auth.verifyOtp({
+          email: normalizedEmail,
+          token,
+          type: fallbackType,
+        });
+        if (secondTry.error) {
+          throw firstTry.error;
+        }
+      }
+
+      setAuthInfo('Email verified successfully. Opening workspace...');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? `${err.message}. If your email only contains a clickable link (no 6-digit code), ensure your Supabase Redirect URLs include this app URL and click Resend.`
+          : 'OTP verification failed.'
+      );
+    } finally {
+      setVerifyingOtp(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const normalizedEmail = email.trim();
+    if (!normalizedEmail) {
+      setAuthError('Enter your email address above before resending verification.');
+      return;
+    }
+
+    setAuthError(null);
+    setAuthInfo(null);
+    setResendingEmail(true);
+
+    try {
+      const redirectTarget = effectiveRedirectUrl || window.location.origin;
+      if (pendingOtpType === 'signup' || authMode === 'signup' || authMode === 'signin') {
+        const { error } = await supabase.auth.resend({
+          type: 'signup',
+          email: normalizedEmail,
+          options: { emailRedirectTo: redirectTarget },
+        });
+        if (error) throw error;
+        setPendingOtpType('signup');
+        setAuthInfo(`Fresh confirmation email sent to ${normalizedEmail} (redirect: ${redirectTarget}).`);
+      } else {
+        const { error } = await supabase.auth.signInWithOtp({
+          email: normalizedEmail,
+          options: { emailRedirectTo: redirectTarget, shouldCreateUser: true },
+        });
+        if (error) throw error;
+        setPendingOtpType('email');
+        setAuthInfo(`Fresh magic link sent to ${normalizedEmail} (redirect: ${redirectTarget}).`);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to resend verification email.');
+    } finally {
+      setResendingEmail(false);
     }
   };
 
@@ -183,7 +398,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
         <div className="absolute top-0 right-1/4 w-96 h-96 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
         <div className="absolute bottom-0 left-1/4 w-96 h-96 bg-teal-500/10 rounded-full blur-3xl pointer-events-none" />
 
-        <div className="relative z-10 max-w-md w-full rounded-3xl bg-slate-900 border border-slate-800 p-7 sm:p-8 shadow-2xl space-y-6">
+        <div className="relative z-10 max-w-md w-full rounded-3xl bg-slate-900 border border-slate-800 p-7 sm:p-8 shadow-2xl space-y-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-500 via-teal-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-emerald-500/20">
@@ -209,40 +424,130 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
             </span>
           </div>
 
+          {callbackError && (
+            <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/35 text-[11px] text-rose-200 space-y-2.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-rose-300">
+                    Email Verification Callback Failed ({callbackError.code})
+                  </p>
+                  <p className="text-rose-200/90 mt-0.5 leading-relaxed">
+                    {callbackError.description}. This usually happens when an inbox security scanner pre-fetches the link, the link was already used, or Supabase&apos;s{' '}
+                    <span className="font-semibold text-white">Site URL / Redirect URLs</span> still point to{' '}
+                    <code className="text-rose-300">http://localhost:3000</code>.
+                  </p>
+                </div>
+              </div>
+
+              {redirectAllowlistUrls.length > 0 && (
+                <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-2.5 space-y-1.5">
+                  <div className="text-[10px] font-semibold text-slate-300">
+                    Add these to Supabase → Authentication → URL Configuration → Redirect URLs:
+                  </div>
+                  {redirectAllowlistUrls.map((url) => (
+                    <div
+                      key={url}
+                      className="flex items-center justify-between gap-2 font-mono text-[10px] text-emerald-300 bg-slate-900 px-2 py-1 rounded-lg border border-slate-800"
+                    >
+                      <span className="truncate">{url}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRedirectUrl(url)}
+                        className="shrink-0 text-slate-400 hover:text-white flex items-center gap-1"
+                        title="Copy Redirect URL"
+                      >
+                        {copiedUrl === url ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('admin');
+                    setAuthError(null);
+                  }}
+                  className="text-[11px] font-bold text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                >
+                  Use Admin Sign-On (No Email Link Required)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCallbackError(null)}
+                  className="text-[10px] text-slate-400 hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Auth Mode Tabs */}
           <div className="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs font-semibold">
             <button
               type="button"
-              onClick={() => { setAuthMode('signin'); setAuthError(null); setAuthInfo(null); }}
+              onClick={() => {
+                setAuthMode('signin');
+                setAuthError(null);
+                setAuthInfo(null);
+              }}
               className={`py-2 rounded-lg transition-colors ${
-                authMode === 'signin' ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+                authMode === 'signin'
+                  ? 'bg-emerald-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               Sign In
             </button>
             <button
               type="button"
-              onClick={() => { setAuthMode('signup'); setAuthError(null); setAuthInfo(null); }}
+              onClick={() => {
+                setAuthMode('signup');
+                setAuthError(null);
+                setAuthInfo(null);
+              }}
               className={`py-2 rounded-lg transition-colors ${
-                authMode === 'signup' ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+                authMode === 'signup'
+                  ? 'bg-emerald-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               Register
             </button>
             <button
               type="button"
-              onClick={() => { setAuthMode('magic'); setAuthError(null); setAuthInfo(null); }}
+              onClick={() => {
+                setAuthMode('magic');
+                setAuthError(null);
+                setAuthInfo(null);
+              }}
               className={`py-2 rounded-lg transition-colors ${
-                authMode === 'magic' ? 'bg-emerald-500 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+                authMode === 'magic'
+                  ? 'bg-emerald-500 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               Magic
             </button>
             <button
               type="button"
-              onClick={() => { setAuthMode('admin'); setAuthError(null); setAuthInfo(null); }}
+              onClick={() => {
+                setAuthMode('admin');
+                setAuthError(null);
+                setAuthInfo(null);
+              }}
               className={`py-2 rounded-lg transition-colors flex items-center justify-center gap-1 ${
-                authMode === 'admin' ? 'bg-amber-400 text-slate-950 font-bold' : 'text-slate-400 hover:text-white'
+                authMode === 'admin'
+                  ? 'bg-amber-400 text-slate-950 font-bold'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               <Shield className="w-3 h-3" />
@@ -253,9 +558,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
           {authMode === 'admin' && (
             <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] leading-relaxed">
               <span className="font-bold text-amber-300 block mb-0.5">
-                Admin Full-Privilege Sign-On
+                Admin Full-Privilege Sign-On (Bypasses Email Confirmation)
               </span>
-              Signs into Supabase Auth with elevated <code className="text-amber-300">ADMIN</code> RLS privileges across all 9 workspace tables. If the test admin user is not yet provisioned, it automatically verifies against server <code className="text-amber-300">ADMIN_TEST_*</code> secrets and provisions the confirmed account.
+              Signs into Supabase Auth with elevated <code className="text-amber-300">ADMIN</code> RLS privileges across all 9 workspace tables. If the test admin user is not yet provisioned, it verifies against server <code className="text-amber-300">ADMIN_TEST_*</code> secrets and creates a pre-confirmed account automatically.
             </div>
           )}
 
@@ -321,7 +626,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
               {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>
                 {authMode === 'magic'
-                  ? 'Send Magic Link'
+                  ? 'Send Magic Link / OTP'
                   : authMode === 'signup'
                   ? 'Create Recruiter Account'
                   : authMode === 'admin'
@@ -330,6 +635,51 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
               </span>
             </button>
           </form>
+
+          {(pendingOtpType !== null || authMode === 'signup' || authMode === 'magic') && (
+            <div className="pt-3 border-t border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-300">
+                  Have a 6-digit verification code or need a fresh email?
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  disabled={resendingEmail}
+                  className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 disabled:opacity-50 shrink-0"
+                >
+                  {resendingEmail ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  <span>Resend Email</span>
+                </button>
+              </div>
+
+              <form onSubmit={handleVerifyOtp} className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Hash className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value)}
+                    placeholder="6-digit OTP code (if in email)"
+                    className="w-full bg-slate-950 text-white placeholder-slate-600 pl-8 pr-3 py-2 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500 text-xs font-mono"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={verifyingOtp || !otpCode.trim()}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs border border-slate-700 transition-colors flex items-center gap-1.5 shrink-0"
+                >
+                  {verifyingOtp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Verify Code</span>
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       </div>
     );

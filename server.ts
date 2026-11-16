@@ -1248,6 +1248,27 @@ async function startServer() {
     }
   });
 
+  // --------------------------------------------------------------------------
+  // GET /api/auth/redirect-config — Runtime URL hints for Supabase Redirect URLs
+  // --------------------------------------------------------------------------
+  app.get('/api/auth/redirect-config', (_req, res) => {
+    const rawAppUrl = (process.env.APP_URL || '').trim();
+    const appUrl =
+      rawAppUrl && rawAppUrl !== 'MY_APP_URL' && rawAppUrl.startsWith('http')
+        ? rawAppUrl.replace(/\/+$/, '')
+        : null;
+
+    return res.json({
+      app_url: appUrl,
+      admin_provision_ready: Boolean(
+        (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim() &&
+          (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() &&
+          (process.env.ADMIN_TEST_EMAIL || '').trim() &&
+          (process.env.ADMIN_TEST_PASSWORD || '').trim()
+      ),
+    });
+  });
+
   // Vite middleware in development; static dist/ in production
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
