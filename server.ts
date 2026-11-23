@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI, Type } from '@google/genai';
+import { registerMarketMapperRoutes } from './server/marketMapperRoutes';
 
 const ADMIN_PRIVILEGES = [
   'ALL_TABLES_CRUD',
@@ -128,7 +129,9 @@ function deterministicJobCalibration(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
+
+  registerMarketMapperRoutes(app);
 
   // --------------------------------------------------------------------------
   // POST /api/calibrate-job — Prompt 1 Job Brief Feasibility & Friction Alerts

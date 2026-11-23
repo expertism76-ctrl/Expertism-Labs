@@ -194,7 +194,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
         if (error) throw error;
         setPendingOtpType('email');
         setAuthInfo(
-          `Magic link & OTP requested (redirect target: ${redirectTarget}). Check your inbox — you can click the link OR enter the 6-digit code below.`
+          `Magic link email sent (redirect target: ${redirectTarget}). Click the link in your email — or if the link redirects to localhost or lacks a 6-digit code, paste the email/redirected URL below.`
         );
       } else if (authMode === 'signup') {
         const { data, error } = await supabase.auth.signUp({
@@ -208,7 +208,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
         if (!data.session) {
           setPendingOtpType('signup');
           setAuthInfo(
-            `Account created for ${normalizedEmail}. Confirm via the email link (redirect target: ${redirectTarget}) or enter your 6-digit confirmation code below.`
+            `Account created for ${normalizedEmail}. Default Supabase emails contain a confirmation link (not a 6-digit code unless {{ .Token }} is added to your Supabase Email Template). Click the link or paste the confirmation/redirected URL below.`
           );
         }
       } else if (authMode === 'admin') {
@@ -258,9 +258,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     const normalizedEmail = email.trim();
-    const token = otpCode.trim();
-    if (!normalizedEmail || !token) {
-      setAuthError('Enter both your email address and the 6-digit verification code from your email.');
+    const rawInput = otpCode.trim();
+    if (!rawInput) {
+      setAuthError('Paste the confirmation link, redirected localhost URL, or 6-digit OTP code.');
       return;
     }
 
@@ -269,10 +269,87 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
     setVerifyingOtp(true);
 
     try {
+      const looksLikeUrlOrParams =
+        rawInput.startsWith('http://') ||
+        rawInput.startsWith('https://') ||
+        rawInput.includes('access_token=') ||
+        rawInput.includes('token_hash=') ||
+        rawInput.includes('token=') ||
+        rawInput.includes('code=');
+
+      if (looksLikeUrlOrParams) {
+        const normalizedUrl = rawInput.startsWith('http')
+          ? rawInput
+          : `https://callback.local/${rawInput.startsWith('?') || rawInput.startsWith('#') ? rawInput : `?${rawInput}`}`;
+        const parsed = new URL(normalizedUrl);
+        const hashParams = new URLSearchParams(
+          parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash
+        );
+        const queryParams = parsed.searchParams;
+
+        const errDesc =
+          hashParams.get('error_description') || queryParams.get('error_description');
+        if (errDesc) {
+          throw new Error(errDesc.replace(/\+/g, ' '));
+        }
+
+        const accessToken = hashParams.get('access_token') || queryParams.get('access_token');
+        const refreshToken = hashParams.get('refresh_token') || queryParams.get('refresh_token');
+        if (accessToken && refreshToken) {
+          const { error } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          if (error) throw error;
+          setAuthInfo('Session restored from callback URL. Opening workspace...');
+          return;
+        }
+
+        const pkceCode = queryParams.get('code');
+        if (pkceCode) {
+          const { error } = await supabase.auth.exchangeCodeForSession(pkceCode);
+          if (error) throw error;
+          setAuthInfo('Code exchanged successfully. Opening workspace...');
+          return;
+        }
+
+        const tokenHash =
+          queryParams.get('token_hash') ||
+          queryParams.get('token') ||
+          hashParams.get('token_hash');
+        const rawType = queryParams.get('type') || hashParams.get('type');
+        if (tokenHash) {
+          const verifyType =
+            rawType === 'signup' ||
+            rawType === 'magiclink' ||
+            rawType === 'email' ||
+            rawType === 'recovery' ||
+            rawType === 'invite' ||
+            rawType === 'email_change'
+              ? rawType
+              : pendingOtpType === 'signup'
+              ? 'signup'
+              : 'email';
+
+          const { error } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: verifyType,
+          });
+          if (error) throw error;
+          setAuthInfo('Email verified from link token. Opening workspace...');
+          return;
+        }
+      }
+
+      if (!normalizedEmail) {
+        setAuthError('Enter your email address above when verifying a 6-digit OTP code.');
+        return;
+      }
+
       const primaryType = pendingOtpType === 'signup' ? 'signup' : 'email';
       const firstTry = await supabase.auth.verifyOtp({
         email: normalizedEmail,
-        token,
+        token: rawInput,
         type: primaryType,
       });
 
@@ -280,7 +357,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
         const fallbackType = primaryType === 'signup' ? 'email' : 'signup';
         const secondTry = await supabase.auth.verifyOtp({
           email: normalizedEmail,
-          token,
+          token: rawInput,
           type: fallbackType,
         });
         if (secondTry.error) {
@@ -292,8 +369,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
     } catch (err) {
       setAuthError(
         err instanceof Error
-          ? `${err.message}. If your email only contains a clickable link (no 6-digit code), ensure your Supabase Redirect URLs include this app URL and click Resend.`
-          : 'OTP verification failed.'
+          ? `${err.message}. Default Supabase emails send a clickable link instead of a 6-digit code (unless {{ .Token }} is added in Authentication → Email Templates). Make sure your Supabase Redirect URLs allowlist this app URL, or use the Admin tab.`
+          : 'Verification failed.'
       );
     } finally {
       setVerifyingOtp(false);
@@ -637,10 +714,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
           </form>
 
           {(pendingOtpType !== null || authMode === 'signup' || authMode === 'magic') && (
-            <div className="pt-3 border-t border-slate-800 space-y-3">
+            <div className="pt-3 border-t border-slate-800 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-slate-300">
-                  Have a 6-digit verification code or need a fresh email?
+                  Verify via Email Link / Redirect URL / 6-digit Code
                 </span>
                 <button
                   type="button"
@@ -657,15 +734,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
                 </button>
               </div>
 
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                Supabase&apos;s default email sends a clickable link (no 6-digit code unless{' '}
+                <code className="text-emerald-400">{'{{ .Token }}'}</code> is added in{' '}
+                <span className="text-slate-300">Authentication → Email Templates</span>). If the link redirected to{' '}
+                <code className="text-slate-300">localhost:3000/#access_token=...</code>, paste that URL below to sign in right away.
+              </p>
+
               <form onSubmit={handleVerifyOtp} className="flex items-center gap-2">
                 <div className="relative flex-1">
                   <Hash className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
-                    inputMode="numeric"
                     value={otpCode}
                     onChange={(e) => setOtpCode(e.target.value)}
-                    placeholder="6-digit OTP code (if in email)"
+                    placeholder="Paste email/redirect URL or 6-digit code"
                     className="w-full bg-slate-950 text-white placeholder-slate-600 pl-8 pr-3 py-2 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500 text-xs font-mono"
                   />
                 </div>
@@ -675,7 +758,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ children }) => {
                   className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs border border-slate-700 transition-colors flex items-center gap-1.5 shrink-0"
                 >
                   {verifyingOtp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Verify Code</span>
+                  <span>Verify</span>
                 </button>
               </form>
             </div>
