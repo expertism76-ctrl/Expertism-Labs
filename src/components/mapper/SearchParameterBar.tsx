@@ -1,13 +1,21 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { ChevronDown, Loader2, MapPin, Plus, Search, X, Check } from 'lucide-react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { ChevronDown, Layers, Loader2, MapPin, Plus, Search, X, Check } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   MARKET_META,
   MarketCountry,
+  MarketMapPreset,
   MarketMapSearchParams,
   MarketRegion,
+  PRESET_VERTICALS,
   SENIORITY_LEVELS,
   SeniorityLevel,
 } from '../../types/marketMap';
+import {
+  containsBooleanSyntax,
+  parseSkillsBoolean,
+  skillsArrayToBoolean,
+} from '../../utils/marketMapUtils';
 
 interface SearchParameterBarProps {
   params: MarketMapSearchParams;
@@ -15,39 +23,10 @@ interface SearchParameterBarProps {
   onSwitchCountry: (country: MarketCountry) => void;
   isMapping: boolean;
   onMapFullMarket: () => void;
+  presets?: MarketMapPreset[];
+  onApplyAllPresets?: (autoRun: boolean) => void;
+  onApplyCategoryPreset?: (vertical: string, autoRun: boolean) => void;
 }
-
-const QUICK_PRESETS: Array<{
-  label: string;
-  primaryTitles: string[];
-  skills: string[];
-}> = [
-  {
-    label: 'Java / JVM Backend',
-    primaryTitles: ['Java Developer'],
-    skills: ['Spring Boot', 'AWS', 'Kafka'],
-  },
-  {
-    label: 'Platform / SRE',
-    primaryTitles: ['Platform Engineer'],
-    skills: ['Kubernetes', 'Terraform', 'AWS'],
-  },
-  {
-    label: 'Python / AI Systems',
-    primaryTitles: ['Python Engineer', 'MLOps Engineer'],
-    skills: ['Python', 'FastAPI', 'PyTorch', 'AWS'],
-  },
-  {
-    label: 'TypeScript / Full Stack',
-    primaryTitles: ['Senior Full Stack Engineer'],
-    skills: ['TypeScript', 'React', 'Node.js', 'PostgreSQL'],
-  },
-  {
-    label: 'Rust / Go Systems',
-    primaryTitles: ['Golang Engineer', 'Rust Developer'],
-    skills: ['Go', 'Rust', 'gRPC', 'Distributed Systems'],
-  },
-];
 
 export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
   params,
@@ -55,24 +34,64 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
   onSwitchCountry,
   isMapping,
   onMapFullMarket,
+  presets = [],
+  onApplyAllPresets,
+  onApplyCategoryPreset,
 }) => {
   const [titleInput, setTitleInput] = useState('');
   const [skillInput, setSkillInput] = useState('');
   const [regionOpen, setRegionOpen] = useState(false);
+  const [categoryMenuOpen, setCategoryMenuOpen] = useState(false);
+  const [showAllTitles, setShowAllTitles] = useState(false);
+  const [showAllSkills, setShowAllSkills] = useState(false);
   const regionRef = useRef<HTMLDivElement | null>(null);
+  const categoryRef = useRef<HTMLDivElement | null>(null);
+  const booleanTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const country: MarketCountry = params.country || 'UK';
   const meta = MARKET_META[country];
+  const skillsMode: 'tags' | 'boolean' =
+    params.skillsInputMode === 'boolean' ||
+    (params.skillsInputMode === undefined && Boolean(params.skillsBoolean?.trim()))
+      ? 'boolean'
+      : 'tags';
+
+  const parsedBoolean = useMemo(
+    () => parseSkillsBoolean(params.skillsBoolean || ''),
+    [params.skillsBoolean]
+  );
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (regionRef.current && !regionRef.current.contains(e.target as Node)) {
         setRegionOpen(false);
       }
+      if (categoryRef.current && !categoryRef.current.contains(e.target as Node)) {
+        setCategoryMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
+
+  const availableCategories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of presets) {
+      const v = p.vertical || 'Custom';
+      counts.set(v, (counts.get(v) || 0) + 1);
+    }
+    const list: Array<{ vertical: string; presetCount: number }> = [];
+    for (const v of PRESET_VERTICALS) {
+      const c = counts.get(v);
+      if (c) list.push({ vertical: v, presetCount: c });
+    }
+    for (const [v, c] of counts.entries()) {
+      if (!PRESET_VERTICALS.includes(v as (typeof PRESET_VERTICALS)[number])) {
+        list.push({ vertical: v, presetCount: c });
+      }
+    }
+    return list;
+  }, [presets]);
 
   const toggleRegion = (region: MarketRegion) => {
     setParams((prev) => {
@@ -111,7 +130,23 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
   };
 
   const addSkill = (raw?: string) => {
-    const parts = (raw ?? skillInput)
+    const rawText = (raw ?? skillInput).trim();
+    if (!rawText) return;
+
+    if (containsBooleanSyntax(rawText)) {
+      const parsed = parseSkillsBoolean(rawText);
+      setParams((prev) => ({
+        ...prev,
+        skillsInputMode: 'boolean',
+        skillsBoolean: rawText,
+        skills: parsed.positiveSkills,
+      }));
+      if (!raw) setSkillInput('');
+      toast.info('Switched stack filter to Boolean mode');
+      return;
+    }
+
+    const parts = rawText
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -123,7 +158,7 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
           next.push(p);
         }
       }
-      return { ...prev, skills: next };
+      return { ...prev, skills: next, skillsInputMode: 'tags' };
     });
     if (!raw) setSkillInput('');
   };
@@ -133,6 +168,73 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
       ...prev,
       skills: prev.skills.filter((s) => s !== skill),
     }));
+  };
+
+  const handleBooleanTextChange = (nextBoolean: string) => {
+    const parsed = parseSkillsBoolean(nextBoolean);
+    setParams((prev) => ({
+      ...prev,
+      skillsInputMode: 'boolean',
+      skillsBoolean: nextBoolean,
+      skills: parsed.positiveSkills,
+    }));
+  };
+
+  const switchSkillsMode = (nextMode: 'tags' | 'boolean') => {
+    if (nextMode === skillsMode) return;
+    if (nextMode === 'boolean') {
+      const seedExpr =
+        params.skillsBoolean?.trim() || skillsArrayToBoolean(params.skills);
+      const parsed = parseSkillsBoolean(seedExpr);
+      setParams((prev) => ({
+        ...prev,
+        skillsInputMode: 'boolean',
+        skillsBoolean: seedExpr,
+        skills: parsed.positiveSkills.length > 0 ? parsed.positiveSkills : prev.skills,
+      }));
+    } else {
+      const derived =
+        parsedBoolean.positiveSkills.length > 0
+          ? parsedBoolean.positiveSkills
+          : params.skills;
+      setParams((prev) => ({
+        ...prev,
+        skillsInputMode: 'tags',
+        skillsBoolean: undefined,
+        skills: derived,
+      }));
+    }
+  };
+
+  const insertBooleanOperator = (snippet: string) => {
+    const current = params.skillsBoolean || '';
+    const el = booleanTextareaRef.current;
+    if (!el) {
+      const spacer = current && !/\s$/.test(current) ? ' ' : '';
+      handleBooleanTextChange(`${current}${spacer}${snippet} `);
+      return;
+    }
+    const start = el.selectionStart ?? current.length;
+    const end = el.selectionEnd ?? current.length;
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const needLeadSpace = before.length > 0 && !/[\s(]$/.test(before);
+    const needTrailSpace = after.length > 0 && !/^[\s)]/.test(after);
+    const insertText =
+      snippet === '()'
+        ? `${needLeadSpace ? ' ' : ''}()${needTrailSpace ? ' ' : ''}`
+        : `${needLeadSpace ? ' ' : ''}${snippet}${needTrailSpace ? ' ' : ' '}`;
+    const nextValue = `${before}${insertText}${after}`;
+    handleBooleanTextChange(nextValue);
+
+    requestAnimationFrame(() => {
+      el.focus();
+      const cursorPos =
+        snippet === '()'
+          ? before.length + (needLeadSpace ? 1 : 0) + 1
+          : before.length + insertText.length;
+      el.setSelectionRange(cursorPos, cursorPos);
+    });
   };
 
   const regionSummary =
@@ -186,27 +288,6 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
               : 'Exhaustive UK employer sweeps across actively hiring advertisers, enterprise engineering hubs, scale-ups, and specialist consultancies.'}
           </p>
         </div>
-
-        {/* Niche Quick Presets */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs font-medium text-slate-500 mr-1">Presets:</span>
-          {QUICK_PRESETS.map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              onClick={() =>
-                setParams((prev) => ({
-                  ...prev,
-                  primaryTitles: preset.primaryTitles,
-                  skills: preset.skills,
-                }))
-              }
-              className="px-2.5 py-1 rounded-md text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {preset.label}
-            </button>
-          ))}
-        </div>
       </div>
 
       {/* Main Parameter Grid */}
@@ -254,9 +335,73 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
 
         {/* Primary Job Titles Tag Input (4 cols) */}
         <div className="xl:col-span-4">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-            Primary Job Titles
-          </label>
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Primary Job Titles
+              {params.primaryTitles.length > 1 && (
+                <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-500 tabular-nums">
+                  ({params.primaryTitles.length})
+                </span>
+              )}
+            </label>
+
+            {presets.length > 0 && (onApplyAllPresets || onApplyCategoryPreset) && (
+              <div className="relative" ref={categoryRef}>
+                <button
+                  type="button"
+                  onClick={() => setCategoryMenuOpen((v) => !v)}
+                  className="h-6 px-2 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-teal-800 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>Load Category / All Presets</span>
+                  <ChevronDown className="w-3 h-3" />
+                </button>
+
+                {categoryMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-80 bg-white border border-slate-200 rounded-lg shadow-lg p-1.5 z-30 max-h-80 overflow-y-auto space-y-0.5">
+                    {onApplyAllPresets && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onApplyAllPresets(false);
+                          setCategoryMenuOpen(false);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-md text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 flex items-center justify-between gap-2 text-left cursor-pointer"
+                      >
+                        <span>All Market Map Presets (Master)</span>
+                        <span className="text-[11px] font-mono text-teal-700 shrink-0 tabular-nums">
+                          {presets.length} presets
+                        </span>
+                      </button>
+                    )}
+                    {onApplyCategoryPreset && availableCategories.length > 0 && (
+                      <>
+                        <div className="px-2.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Entire Job Title Categories
+                        </div>
+                        {availableCategories.map((cat) => (
+                          <button
+                            key={cat.vertical}
+                            type="button"
+                            onClick={() => {
+                              onApplyCategoryPreset(cat.vertical, false);
+                              setCategoryMenuOpen(false);
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-2 text-left cursor-pointer"
+                          >
+                            <span className="truncate">{cat.vertical}</span>
+                            <span className="text-[11px] font-mono text-slate-400 shrink-0 tabular-nums">
+                              {cat.presetCount}
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="flex items-center gap-1.5">
             <input
               type="text"
@@ -282,7 +427,10 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
           </div>
           {params.primaryTitles.length > 0 && (
             <div className="flex flex-wrap gap-1.5 mt-2">
-              {params.primaryTitles.map((t) => (
+              {(showAllTitles
+                ? params.primaryTitles
+                : params.primaryTitles.slice(0, 6)
+              ).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -294,53 +442,161 @@ export const SearchParameterBar: React.FC<SearchParameterBarProps> = ({
                   <X className="w-3 h-3 text-slate-300" />
                 </button>
               ))}
+              {params.primaryTitles.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllTitles((v) => !v)}
+                  className="inline-flex items-center px-2 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 cursor-pointer tabular-nums"
+                >
+                  {showAllTitles
+                    ? 'Show fewer'
+                    : `+${params.primaryTitles.length - 6} more`}
+                </button>
+              )}
             </div>
           )}
         </div>
 
-        {/* Technical Skills / Stack Tag Input (3 cols) */}
+        {/* Technical Skills / Stack Tag or Boolean Input (3 cols) */}
         <div className="xl:col-span-3">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-            Technical Skills / Stack (Optional)
-          </label>
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              value={skillInput}
-              onChange={(e) => setSkillInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addSkill();
-                }
-              }}
-              placeholder="Spring Boot, AWS, Kafka"
-              className="flex-1 h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
-            />
-            <button
-              type="button"
-              onClick={() => addSkill()}
-              className="h-10 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <label
+              htmlFor="skills-stack-input"
+              className="block text-xs font-semibold text-slate-700 truncate"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add</span>
-            </button>
-          </div>
-          {params.skills.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {params.skills.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => removeSkill(s)}
-                  title="Click to remove skill"
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-800 hover:bg-slate-200 border border-slate-200 cursor-pointer"
-                >
-                  <span>{s}</span>
-                  <X className="w-3 h-3 text-slate-500" />
-                </button>
-              ))}
+              Technical Skills / Stack (Optional)
+            </label>
+            <div
+              role="group"
+              aria-label="Technical Skills Input Mode"
+              className="inline-flex items-center p-0.5 bg-slate-100 rounded-md border border-slate-200 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => switchSkillsMode('tags')}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  skillsMode === 'tags'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Tags
+              </button>
+              <button
+                type="button"
+                onClick={() => switchSkillsMode('boolean')}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  skillsMode === 'boolean'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Boolean
+              </button>
             </div>
+          </div>
+
+          {skillsMode === 'boolean' ? (
+            <div className="space-y-1.5">
+              <textarea
+                id="skills-stack-input"
+                ref={booleanTextareaRef}
+                rows={2}
+                value={params.skillsBoolean || ''}
+                onChange={(e) => handleBooleanTextChange(e.target.value)}
+                placeholder='e.g. ("Spring Boot" OR Quarkus) AND AWS NOT PHP'
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700 resize-y leading-relaxed"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1">
+                  {['AND', 'OR', 'NOT', '()'].map((op) => (
+                    <button
+                      key={op}
+                      type="button"
+                      onClick={() => insertBooleanOperator(op)}
+                      className="h-6 px-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-mono text-[11px] font-semibold text-slate-700 cursor-pointer"
+                    >
+                      {op}
+                    </button>
+                  ))}
+                  {Boolean(params.skillsBoolean?.trim()) && (
+                    <button
+                      type="button"
+                      onClick={() => handleBooleanTextChange('')}
+                      className="h-6 px-1.5 rounded border border-slate-200 bg-white hover:bg-red-50 hover:border-red-200 hover:text-red-700 text-[11px] font-medium text-slate-500 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] text-slate-500 tabular-nums truncate">
+                  {parsedBoolean.positiveSkills.length} term
+                  {parsedBoolean.positiveSkills.length === 1 ? '' : 's'}
+                  {parsedBoolean.excludedSkills.length > 0
+                    ? ` · Excludes: ${parsedBoolean.excludedSkills.slice(0, 3).join(', ')}${
+                        parsedBoolean.excludedSkills.length > 3 ? '…' : ''
+                      }`
+                    : ''}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-1.5">
+                <input
+                  id="skills-stack-input"
+                  type="text"
+                  value={skillInput}
+                  onChange={(e) => setSkillInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addSkill();
+                    }
+                  }}
+                  placeholder="Spring Boot, AWS or Boolean..."
+                  className="flex-1 h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
+                />
+                <button
+                  type="button"
+                  onClick={() => addSkill()}
+                  className="h-10 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add</span>
+                </button>
+              </div>
+              {params.skills.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {(showAllSkills
+                    ? params.skills
+                    : params.skills.slice(0, 10)
+                  ).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => removeSkill(s)}
+                      title="Click to remove skill"
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium bg-slate-100 text-slate-800 hover:bg-slate-200 border border-slate-200 cursor-pointer"
+                    >
+                      <span>{s}</span>
+                      <X className="w-3 h-3 text-slate-500" />
+                    </button>
+                  ))}
+                  {params.skills.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllSkills((v) => !v)}
+                      className="inline-flex items-center px-2 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 cursor-pointer tabular-nums"
+                    >
+                      {showAllSkills
+                        ? 'Show fewer'
+                        : `+${params.skills.length - 10} more`}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </div>
 

@@ -1,6 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import {
   ArrowDownUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -10,18 +11,24 @@ import {
   Loader2,
   PlusCircle,
   Search,
+  Send,
   ShieldAlert,
   Table as TableIcon,
+  X,
 } from 'lucide-react';
 import {
   CompanyTier,
+  CrmSyncRecord,
   HiringStatus,
   MARKET_META,
   MarketCountry,
   MarketMapCompany,
   SavedMarketMap,
+  ZohoCrmModule,
 } from '../../types/marketMap';
+import { BulkCrmProgress } from '../../hooks/useMarketMapper';
 import { formatSalaryRange } from '../../utils/marketMapUtils';
+import { MarketTrends } from './MarketTrends';
 
 interface MarketResultsWorkspaceProps {
   country: MarketCountry;
@@ -34,9 +41,29 @@ interface MarketResultsWorkspaceProps {
   onDeepenMarketSweep: () => void;
   onExportCsv: () => void;
   onSelectCompany: (company: MarketMapCompany) => void;
+  isCrmConfigured: boolean;
+  crmTargetModule: ZohoCrmModule;
+  crmSentByCompany: Record<string, CrmSyncRecord>;
+  sendingCrmKeys: Record<string, boolean>;
+  bulkCrmProgress: BulkCrmProgress;
+  onSendCompanyToCrm: (company: MarketMapCompany) => Promise<{ ok: boolean; error?: string }>;
+  onBulkSendToCrm: (companies: MarketMapCompany[]) => Promise<void>;
+  onCancelBulkCrm: () => void;
+  onOpenApiSettings: () => void;
 }
 
 type SortKey = 'urgency' | 'roles' | 'salary' | 'daysOpen' | 'name';
+
+function formatShortSentTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
 
 export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
   country,
@@ -49,6 +76,15 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
   onDeepenMarketSweep,
   onExportCsv,
   onSelectCompany,
+  isCrmConfigured,
+  crmTargetModule,
+  crmSentByCompany,
+  sendingCrmKeys,
+  bulkCrmProgress,
+  onSendCompanyToCrm,
+  onBulkSendToCrm,
+  onCancelBulkCrm,
+  onOpenApiSettings,
 }) => {
   const effectiveCountry: MarketCountry = activeMap?.params.country || country || 'UK';
   const meta = MARKET_META[effectiveCountry];
@@ -64,6 +100,8 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
   const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [pageSize, setPageSize] = useState<number>(25);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [dismissedBulkSummary, setDismissedBulkSummary] = useState(false);
 
   // Sync tab when hiringFilter is explicitly narrowed
   useEffect(() => {
@@ -74,6 +112,16 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
   useEffect(() => {
     setCurrentPage(1);
   }, [activeResultTab, searchQuery, hiringFilter, tierFilter, hideClientsDnp, sortBy, pageSize, activeMap?.id]);
+
+  useEffect(() => {
+    setSelectedKeys([]);
+  }, [activeMap?.id]);
+
+  useEffect(() => {
+    if (bulkCrmProgress.active) {
+      setDismissedBulkSummary(false);
+    }
+  }, [bulkCrmProgress.active]);
 
   // Summary Telemetry Calculations
   const telemetry = useMemo(() => {
@@ -189,6 +237,94 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
     const start = (safePage - 1) * pageSize;
     return tabRows.slice(start, start + pageSize);
   }, [tabRows, pageSize, safePage]);
+
+  const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  const selectedFilteredCompanies = useMemo(
+    () => filteredByCommon.filter((c) => selectedKeySet.has(c.normalizedKey)),
+    [filteredByCommon, selectedKeySet]
+  );
+  const allOnPageSelected =
+    paginatedRows.length > 0 &&
+    paginatedRows.every((c) => selectedKeySet.has(c.normalizedKey));
+
+  const toggleCompanySelected = (companyKey: string) => {
+    setSelectedKeys((prev) =>
+      prev.includes(companyKey)
+        ? prev.filter((k) => k !== companyKey)
+        : [...prev, companyKey]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    if (allOnPageSelected) {
+      const pageSet = new Set(paginatedRows.map((c) => c.normalizedKey));
+      setSelectedKeys((prev) => prev.filter((k) => !pageSet.has(k)));
+    } else {
+      setSelectedKeys((prev) =>
+        Array.from(new Set([...prev, ...paginatedRows.map((c) => c.normalizedKey)]))
+      );
+    }
+  };
+
+  const renderCrmButton = (c: MarketMapCompany, compact = false) => {
+    const isSending = Boolean(sendingCrmKeys[c.normalizedKey]);
+    const sentInfo = crmSentByCompany[c.normalizedKey];
+    const sentTime = sentInfo ? formatShortSentTime(sentInfo.sentAtUtc) : '';
+    return (
+      <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          disabled={isSending || bulkCrmProgress.active}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!isCrmConfigured) {
+              onOpenApiSettings();
+              return;
+            }
+            void onSendCompanyToCrm(c);
+          }}
+          title={
+            !isCrmConfigured
+              ? 'Configure Zoho CRM Webhook in API Settings first'
+              : sentInfo
+              ? `Re-send to Zoho CRM (${crmTargetModule}) · Last sent ${new Date(
+                  sentInfo.sentAtUtc
+                ).toLocaleString('en-GB')}`
+              : `Send ${c.companyName} & decision-makers to Zoho CRM (${crmTargetModule})`
+          }
+          className={`${
+            compact ? 'h-7 px-2' : 'h-7 px-2.5'
+          } rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-60 ${
+            sentInfo
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+              : 'bg-white border-slate-300 text-slate-700 hover:border-teal-700 hover:text-teal-900 hover:bg-teal-50'
+          }`}
+        >
+          {isSending ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin text-teal-700" />
+              <span>Sending...</span>
+            </>
+          ) : sentInfo ? (
+            <>
+              <Check className="w-3 h-3 text-emerald-700" />
+              <span>Sent</span>
+              {sentTime && (
+                <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                  {sentTime}
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              <Send className="w-3 h-3" />
+              <span>Send to CRM</span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  };
 
   // Loading Skeleton during initial sweep
   if (isMapping) {
@@ -326,6 +462,13 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
         </div>
       </div>
 
+      {/* 12-Month Market Trends (Recharts Supply vs Demand) */}
+      <MarketTrends
+        companies={filteredByCommon}
+        activeMap={activeMap}
+        country={effectiveCountry}
+      />
+
       {/* Main Workspace Surface */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {/* Tabs + Export Bar */}
@@ -362,6 +505,67 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedFilteredCompanies.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkCrmProgress.active}
+                  onClick={() => {
+                    if (!isCrmConfigured) {
+                      onOpenApiSettings();
+                      return;
+                    }
+                    setDismissedBulkSummary(false);
+                    void onBulkSendToCrm(selectedFilteredCompanies);
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer tabular-nums"
+                >
+                  {bulkCrmProgress.active ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    Send Selected to CRM ({selectedFilteredCompanies.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkCrmProgress.active}
+                  onClick={() => setSelectedKeys([])}
+                  className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer whitespace-nowrap"
+                >
+                  Clear ({selectedFilteredCompanies.length})
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={bulkCrmProgress.active || tabRows.length === 0}
+                onClick={() => {
+                  if (!isCrmConfigured) {
+                    onOpenApiSettings();
+                    return;
+                  }
+                  setDismissedBulkSummary(false);
+                  void onBulkSendToCrm(tabRows);
+                }}
+                title={
+                  isCrmConfigured
+                    ? `Send all ${tabRows.length} currently filtered companies in this tab to Zoho CRM (${crmTargetModule})`
+                    : 'Configure Zoho CRM Webhook in API Settings first'
+                }
+                className="h-9 px-3.5 rounded-lg border border-teal-700 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 text-xs font-semibold text-teal-900 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer tabular-nums disabled:cursor-not-allowed"
+              >
+                {bulkCrmProgress.active ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>Send Filtered to CRM ({tabRows.length})</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onExportCsv}
@@ -463,6 +667,66 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
           </button>
         </div>
 
+        {/* Sequential Bulk Zoho CRM Progress & Summary Banner */}
+        {(bulkCrmProgress.active ||
+          (!dismissedBulkSummary && bulkCrmProgress.summaryMessage)) && (
+          <div className="px-5 py-3 border-b border-slate-200 bg-teal-50/70 space-y-2">
+            {bulkCrmProgress.active ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-semibold text-teal-900 tabular-nums">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                    <span>
+                      Sending {Math.min(bulkCrmProgress.total, bulkCrmProgress.completed + 1)} of{' '}
+                      {bulkCrmProgress.total} to Zoho CRM ({crmTargetModule})
+                      {bulkCrmProgress.currentCompanyName
+                        ? ` — ${bulkCrmProgress.currentCompanyName}`
+                        : '...'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-[11px] text-teal-800 tabular-nums">
+                      {bulkCrmProgress.succeeded} sent
+                      {bulkCrmProgress.failed > 0 ? ` · ${bulkCrmProgress.failed} failed` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onCancelBulkCrm}
+                      className="h-6 px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                    >
+                      Stop
+                    </button>
+                  </div>
+                </div>
+                <div className="w-full h-1.5 bg-teal-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-teal-700 transition-all duration-200"
+                    style={{
+                      width: `${Math.round(
+                        (bulkCrmProgress.completed / Math.max(1, bulkCrmProgress.total)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900 tabular-nums">
+                  {bulkCrmProgress.summaryMessage}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDismissedBulkSummary(true)}
+                  aria-label="Dismiss CRM export summary"
+                  className="p-1 rounded text-slate-500 hover:text-slate-900 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Results Table or Cards */}
         {paginatedRows.length === 0 ? (
           <div className="p-10 text-center space-y-2">
@@ -479,127 +743,187 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/50 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Company Name</th>
+                    <th className="py-3 pl-4 pr-2 w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all companies on page"
+                        checked={allOnPageSelected}
+                        onChange={toggleSelectPage}
+                        className="rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-3 px-3">Company Name</th>
                     <th className="py-3 px-3">Company Tier</th>
                     <th className="py-3 px-3 text-right">Open Roles</th>
                     <th className="py-3 px-3">Exact Job Titles Found</th>
                     <th className="py-3 px-3 text-right">Salary / Rate ({defaultCurrency})</th>
                     <th className="py-3 px-3 text-right">Days Open</th>
-                    <th className="py-3 px-4 text-right">BD Urgency</th>
+                    <th className="py-3 px-3 text-right">BD Urgency</th>
+                    <th className="py-3 pl-3 pr-4 text-right">CRM Export</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {paginatedRows.map((c) => (
-                    <tr
-                      key={c.id}
-                      onClick={() => onSelectCompany(c)}
-                      className="hover:bg-teal-50/40 transition-colors cursor-pointer group"
-                    >
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-900 group-hover:text-teal-800 flex items-center gap-2">
-                          <span>{c.companyName}</span>
-                          {c.isClientDnp && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
-                              <ShieldAlert className="w-3.5 h-3.5" />
-                              Client DNP
-                            </span>
-                          )}
-                          <ExternalLink className="w-3 h-3 text-slate-300 group-hover:text-teal-700 shrink-0" />
-                        </div>
-                        <div className="text-xs text-slate-500 mt-0.5">
-                          {c.region} · {c.domain}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
-                        {c.companyTier}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                        {c.openRoleCount}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-700 max-w-xs">
-                        {c.exactJobTitlesFound.length > 0
-                          ? c.exactJobTitlesFound.slice(0, 3).join(' · ')
-                          : 'Engineering openings'}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-xs text-slate-900 tabular-nums whitespace-nowrap">
-                        {formatSalaryRange(
-                          c.salaryMinGbp,
-                          c.salaryMaxGbp,
-                          c.compType,
-                          c.currency || defaultCurrency
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
-                        {c.daysOpen !== null ? `${c.daysOpen}d` : '—'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs font-bold tabular-nums whitespace-nowrap">
-                        <span
-                          className={
-                            c.bdUrgencyScore >= 80
-                              ? 'text-teal-800'
-                              : c.bdUrgencyScore >= 60
-                              ? 'text-amber-700'
-                              : 'text-slate-600'
-                          }
+                  {paginatedRows.map((c) => {
+                    const isChecked = selectedKeySet.has(c.normalizedKey);
+                    return (
+                      <tr
+                        key={c.id}
+                        onClick={() => onSelectCompany(c)}
+                        className={`hover:bg-teal-50/40 transition-colors cursor-pointer group ${
+                          isChecked ? 'bg-teal-50/30' : ''
+                        }`}
+                      >
+                        <td
+                          className="py-3 pl-4 pr-2"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          {c.bdUrgencyScore}/100
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${c.companyName}`}
+                            checked={isChecked}
+                            onChange={() => toggleCompanySelected(c.normalizedKey)}
+                            className="rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold text-slate-900 group-hover:text-teal-800 flex items-center gap-2">
+                            <span>{c.companyName}</span>
+                            {c.isClientDnp && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                Client DNP
+                              </span>
+                            )}
+                            <ExternalLink className="w-3 h-3 text-slate-300 group-hover:text-teal-700 shrink-0" />
+                          </div>
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            {c.region} · {c.domain}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {c.companyTier}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                          {c.openRoleCount}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-700 max-w-xs">
+                          {c.exactJobTitlesFound.length > 0
+                            ? c.exactJobTitlesFound.slice(0, 3).join(' · ')
+                            : 'Engineering openings'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-xs text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatSalaryRange(
+                            c.salaryMinGbp,
+                            c.salaryMaxGbp,
+                            c.compType,
+                            c.currency || defaultCurrency
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                          {c.daysOpen !== null ? `${c.daysOpen}d` : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono text-xs font-bold tabular-nums whitespace-nowrap">
+                          <span
+                            className={
+                              c.bdUrgencyScore >= 80
+                                ? 'text-teal-800'
+                                : c.bdUrgencyScore >= 60
+                                ? 'text-amber-700'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {c.bdUrgencyScore}/100
+                          </span>
+                        </td>
+                        <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                          {renderCrmButton(c, true)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : (
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/50 text-xs font-semibold text-slate-600">
-                    <th className="py-3 px-4">Company Name</th>
+                    <th className="py-3 pl-4 pr-2 w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all companies on page"
+                        checked={allOnPageSelected}
+                        onChange={toggleSelectPage}
+                        className="rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-3 px-3">Company Name</th>
                     <th className="py-3 px-3">Company Tier</th>
                     <th className="py-3 px-3">Core Tech Stack</th>
                     <th className="py-3 px-3 whitespace-nowrap">Est. Eng Team Size</th>
                     <th className="py-3 px-3">SIC Sector</th>
-                    <th className="py-3 px-4">Headhunting / MPC Angle</th>
+                    <th className="py-3 px-3">Headhunting / MPC Angle</th>
+                    <th className="py-3 pl-3 pr-4 text-right">CRM Export</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {paginatedRows.map((c) => (
-                    <tr
-                      key={c.id}
-                      onClick={() => onSelectCompany(c)}
-                      className="hover:bg-teal-50/40 transition-colors cursor-pointer group"
-                    >
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-900 group-hover:text-teal-800 flex items-center gap-2">
-                          <span>{c.companyName}</span>
-                          {c.isClientDnp && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
-                              <ShieldAlert className="w-3.5 h-3.5" />
-                              Client DNP
-                            </span>
-                          )}
-                          <ExternalLink className="w-3 h-3 text-slate-300 group-hover:text-teal-700 shrink-0" />
-                        </div>
-                        <div className="text-xs text-slate-500 mt-0.5">
-                          {c.region} · {c.domain}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
-                        {c.companyTier}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-700 max-w-xs">
-                        {c.coreTechStack.join(' · ')}
-                      </td>
-                      <td className="py-3 px-3 text-xs font-mono text-slate-800 tabular-nums whitespace-nowrap">
-                        {c.estimatedEngTeamSize}
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-600 max-w-[180px]">
-                        {c.sicSector}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-700 max-w-sm leading-relaxed">
-                        {c.headhuntingAngle}
-                      </td>
-                    </tr>
-                  ))}
+                  {paginatedRows.map((c) => {
+                    const isChecked = selectedKeySet.has(c.normalizedKey);
+                    return (
+                      <tr
+                        key={c.id}
+                        onClick={() => onSelectCompany(c)}
+                        className={`hover:bg-teal-50/40 transition-colors cursor-pointer group ${
+                          isChecked ? 'bg-teal-50/30' : ''
+                        }`}
+                      >
+                        <td
+                          className="py-3 pl-4 pr-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${c.companyName}`}
+                            checked={isChecked}
+                            onChange={() => toggleCompanySelected(c.normalizedKey)}
+                            className="rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold text-slate-900 group-hover:text-teal-800 flex items-center gap-2">
+                            <span>{c.companyName}</span>
+                            {c.isClientDnp && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                Client DNP
+                              </span>
+                            )}
+                            <ExternalLink className="w-3 h-3 text-slate-300 group-hover:text-teal-700 shrink-0" />
+                          </div>
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            {c.region} · {c.domain}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {c.companyTier}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-700 max-w-xs">
+                          {c.coreTechStack.join(' · ')}
+                        </td>
+                        <td className="py-3 px-3 text-xs font-mono text-slate-800 tabular-nums whitespace-nowrap">
+                          {c.estimatedEngTeamSize}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-600 max-w-[180px]">
+                          {c.sicSector}
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-700 max-w-sm leading-relaxed">
+                          {c.headhuntingAngle}
+                        </td>
+                        <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
+                          {renderCrmButton(c, true)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -607,66 +931,98 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
         ) : (
           /* Card View */
           <div className="p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {paginatedRows.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => onSelectCompany(c)}
-                className="text-left p-4 rounded-xl border border-slate-200 bg-white hover:border-teal-600 transition-colors space-y-2.5 cursor-pointer"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">
-                      {c.companyName}
-                    </h3>
-                    <div className="text-xs text-slate-500 mt-0.5">
-                      {c.companyTier} · {c.region} · {c.domain}
-                    </div>
-                  </div>
-                  {c.hiringStatus === 'ACTIVE' ? (
-                    <span className="text-xs font-mono font-bold text-teal-800 tabular-nums shrink-0">
-                      {c.bdUrgencyScore}/100
-                    </span>
-                  ) : (
-                    <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
-                      {c.estimatedEngTeamSize}
-                    </span>
-                  )}
-                </div>
-
-                {c.isClientDnp && (
-                  <div className="text-xs font-semibold text-red-700 flex items-center gap-1">
-                    <ShieldAlert className="w-3.5 h-3.5" />
-                    <span>Client — Do Not Poach</span>
-                  </div>
-                )}
-
-                {activeResultTab === 'ACTIVE' ? (
-                  <div className="text-xs text-slate-700 space-y-1">
-                    <div className="font-medium text-slate-900 tabular-nums">
-                      {c.openRoleCount} open roles ·{' '}
-                      {formatSalaryRange(
-                        c.salaryMinGbp,
-                        c.salaryMaxGbp,
-                        c.compType,
-                        c.currency || defaultCurrency
+            {paginatedRows.map((c) => {
+              const isChecked = selectedKeySet.has(c.normalizedKey);
+              return (
+                <div
+                  key={c.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectCompany(c)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectCompany(c);
+                    }
+                  }}
+                  className={`text-left p-4 rounded-xl border bg-white hover:border-teal-600 transition-colors flex flex-col justify-between gap-3 cursor-pointer ${
+                    isChecked ? 'border-teal-700 bg-teal-50/20' : 'border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${c.companyName}`}
+                          checked={isChecked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleCompanySelected(c.normalizedKey)}
+                          className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-bold text-slate-900 truncate">
+                            {c.companyName}
+                          </h3>
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            {c.companyTier} · {c.region} · {c.domain}
+                          </div>
+                        </div>
+                      </div>
+                      {c.hiringStatus === 'ACTIVE' ? (
+                        <span className="text-xs font-mono font-bold text-teal-800 tabular-nums shrink-0">
+                          {c.bdUrgencyScore}/100
+                        </span>
+                      ) : (
+                        <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
+                          {c.estimatedEngTeamSize}
+                        </span>
                       )}
-                      {c.daysOpen !== null ? ` · ${c.daysOpen}d open` : ''}
                     </div>
-                    <div className="text-slate-600 line-clamp-2">
-                      {c.exactJobTitlesFound.join(' · ') || 'Active engineering roles'}
-                    </div>
+
+                    {c.isClientDnp && (
+                      <div className="text-xs font-semibold text-red-700 flex items-center gap-1">
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>Client — Do Not Poach</span>
+                      </div>
+                    )}
+
+                    {activeResultTab === 'ACTIVE' ? (
+                      <div className="text-xs text-slate-700 space-y-1">
+                        <div className="font-medium text-slate-900 tabular-nums">
+                          {c.openRoleCount} open roles ·{' '}
+                          {formatSalaryRange(
+                            c.salaryMinGbp,
+                            c.salaryMaxGbp,
+                            c.compType,
+                            c.currency || defaultCurrency
+                          )}
+                          {c.daysOpen !== null ? ` · ${c.daysOpen}d open` : ''}
+                        </div>
+                        <div className="text-slate-600 line-clamp-2">
+                          {c.exactJobTitlesFound.join(' · ') || 'Active engineering roles'}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-slate-700 space-y-1">
+                        <div className="text-slate-900 font-medium">
+                          {c.coreTechStack.join(' · ')}
+                        </div>
+                        <div className="text-slate-600 line-clamp-2">{c.headhuntingAngle}</div>
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="text-xs text-slate-700 space-y-1">
-                    <div className="text-slate-900 font-medium">
-                      {c.coreTechStack.join(' · ')}
-                    </div>
-                    <div className="text-slate-600 line-clamp-2">{c.headhuntingAngle}</div>
+
+                  <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-teal-800 inline-flex items-center gap-1">
+                      <span>View Intel</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </span>
+                    {renderCrmButton(c)}
                   </div>
-                )}
-              </button>
-            ))}
+                </div>
+              );
+            })}
           </div>
         )}
 

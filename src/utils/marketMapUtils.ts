@@ -26,10 +26,180 @@ export function formatGbpRange(
   return formatSalaryRange(min, max, compType, currency);
 }
 
+export interface ParsedSkillsBoolean {
+  positiveSkills: string[];
+  excludedSkills: string[];
+  normalizedBoolean: string;
+  xrayBoolean: string;
+}
+
+export function containsBooleanSyntax(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  if (/\b(AND|OR|NOT)\b/.test(trimmed)) return true;
+  if (/[()]/.test(trimmed)) return true;
+  if (/(?:^|\s)-(?:"[^"]+"|[a-zA-Z0-9.#+_]+)/.test(trimmed)) return true;
+  return false;
+}
+
+export function skillsArrayToBoolean(skills: string[]): string {
+  const clean = skills.map((s) => s.trim()).filter(Boolean);
+  if (clean.length === 0) return '';
+  return clean
+    .map((s) => (/\s/.test(s) && !(s.startsWith('"') && s.endsWith('"')) ? `"${s}"` : s))
+    .join(' AND ');
+}
+
+function formatBooleanTerm(rawTerm: string): string {
+  const unquoted = rawTerm.replace(/^"(.*)"$/, '$1').trim();
+  if (!unquoted) return '';
+  return /\s/.test(unquoted) ? `"${unquoted}"` : unquoted;
+}
+
+function hasSingleOuterParentheses(expr: string): boolean {
+  const s = expr.trim();
+  if (!s.startsWith('(') || !s.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '"') {
+      i += 1;
+      while (i < s.length && s[i] !== '"') i += 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0 && i < s.length - 1) {
+        return false;
+      }
+    }
+  }
+  return depth === 0;
+}
+
+export function parseSkillsBoolean(expr: string): ParsedSkillsBoolean {
+  const trimmed = (expr || '').trim();
+  if (!trimmed) {
+    return {
+      positiveSkills: [],
+      excludedSkills: [],
+      normalizedBoolean: '',
+      xrayBoolean: '',
+    };
+  }
+
+  const tokenMatches = trimmed.match(/-"[^"]+"|-[^\s()"]+|[()]|"[^"]+"|[^\s()"]+/g) || [];
+  const positiveSkills: string[] = [];
+  const excludedSkills: string[] = [];
+  const posSeen = new Set<string>();
+  const excSeen = new Set<string>();
+
+  const pushUnique = (list: string[], seen: Set<string>, val: string) => {
+    const clean = val.replace(/^"(.*)"$/, '$1').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(clean);
+    }
+  };
+
+  const normParts: string[] = [];
+  const xrayParts: string[] = [];
+
+  let negateNext = false;
+  let parenDepth = 0;
+  const notGroupDepths: number[] = [];
+
+  for (let i = 0; i < tokenMatches.length; i += 1) {
+    const tok = tokenMatches[i];
+    const upper = tok.toUpperCase();
+
+    if (tok === '(') {
+      parenDepth += 1;
+      normParts.push('(');
+      if (negateNext) {
+        notGroupDepths.push(parenDepth);
+        negateNext = false;
+      } else {
+        xrayParts.push('(');
+      }
+      continue;
+    }
+
+    if (tok === ')') {
+      const closingNotGroup =
+        notGroupDepths.length > 0 && notGroupDepths[notGroupDepths.length - 1] === parenDepth;
+      if (closingNotGroup) {
+        notGroupDepths.pop();
+      } else {
+        xrayParts.push(')');
+      }
+      parenDepth = Math.max(0, parenDepth - 1);
+      normParts.push(')');
+      negateNext = false;
+      continue;
+    }
+
+    if (upper === 'NOT') {
+      negateNext = true;
+      normParts.push('NOT');
+      continue;
+    }
+
+    if (upper === 'AND' || upper === 'OR') {
+      normParts.push(upper);
+      if (notGroupDepths.length === 0) {
+        xrayParts.push(upper);
+      }
+      continue;
+    }
+
+    const inNotGroup = notGroupDepths.length > 0;
+    const isDashNegated = tok.startsWith('-') && tok.length > 1;
+    const rawTerm = isDashNegated ? tok.slice(1) : tok;
+    const formatted = formatBooleanTerm(rawTerm);
+    if (!formatted) continue;
+
+    if (isDashNegated || negateNext || inNotGroup) {
+      pushUnique(excludedSkills, excSeen, rawTerm);
+      if (isDashNegated && !negateNext) {
+        normParts.push('NOT', formatted);
+      } else {
+        normParts.push(formatted);
+      }
+      xrayParts.push(`-${formatted}`);
+      negateNext = false;
+    } else {
+      pushUnique(positiveSkills, posSeen, rawTerm);
+      normParts.push(formatted);
+      xrayParts.push(formatted);
+    }
+  }
+
+  const joinParts = (parts: string[]) =>
+    parts
+      .join(' ')
+      .replace(/\(\s+/g, '(')
+      .replace(/\s+\)/g, ')')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  return {
+    positiveSkills,
+    excludedSkills,
+    normalizedBoolean: joinParts(normParts),
+    xrayBoolean: joinParts(xrayParts),
+  };
+}
+
 export function buildBooleanString(args: {
   country?: MarketCountry;
   titles: string[];
   skills: string[];
+  skillsBoolean?: string;
+  skillsInputMode?: 'tags' | 'boolean';
   regions: MarketRegion[];
   mode: 'linkedin' | 'xray';
 }): string {
@@ -44,10 +214,26 @@ export function buildBooleanString(args: {
       ? `(${cleanTitles.map((t) => `"${t}"`).join(' OR ')})`
       : '("Software Engineer")';
 
-  const skillClause =
-    cleanSkills.length > 0
-      ? ` AND (${cleanSkills.map((s) => `"${s}"`).join(' OR ')})`
-      : '';
+  let skillClause = '';
+  const hasRawBoolean =
+    (args.skillsInputMode === 'boolean' || Boolean(args.skillsBoolean?.trim())) &&
+    Boolean(args.skillsBoolean?.trim());
+
+  if (hasRawBoolean && args.skillsBoolean) {
+    const parsed = parseSkillsBoolean(args.skillsBoolean);
+    const expr = args.mode === 'xray' ? parsed.xrayBoolean : parsed.normalizedBoolean;
+    if (expr) {
+      if (args.mode === 'xray' && parsed.positiveSkills.length === 0) {
+        skillClause = ` ${expr}`;
+      } else if (hasSingleOuterParentheses(expr)) {
+        skillClause = ` AND ${expr}`;
+      } else {
+        skillClause = ` AND (${expr})`;
+      }
+    }
+  } else if (cleanSkills.length > 0) {
+    skillClause = ` AND (${cleanSkills.map((s) => `"${s}"`).join(' OR ')})`;
+  }
 
   const locationTerms = cleanRegions.map((r) => {
     if (r === 'Reading/Thames Valley') return '"Reading" OR "Thames Valley"';
@@ -114,6 +300,141 @@ export function buildCompaniesHouseUrl(
   return `https://find-and-update.company-information.service.gov.uk/search?q=${encodeURIComponent(
     companyName.trim()
   )}`;
+}
+
+export function sanitizeExternalUrl(url: string | null | undefined): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildGoogleSearchUrl(query: string): string {
+  return `https://www.google.com/search?q=${encodeURIComponent(query.trim())}`;
+}
+
+export function buildCompanyDecisionMakerXRayQuery(args: {
+  companyName: string;
+  roles?: string[];
+  region?: string;
+  country?: MarketCountry;
+  skills?: string[];
+}): string {
+  const cleanCompany = args.companyName.replace(/"/g, '').trim();
+  const roles = (
+    args.roles && args.roles.length > 0
+      ? args.roles
+      : ['CTO', 'VP Engineering', 'Head of Engineering', 'Engineering Manager', 'Head of Talent Acquisition']
+  )
+    .map((r) => r.replace(/"/g, '').trim())
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const roleClause = `(${roles.map((r) => `"${r}"`).join(' OR ')})`;
+  const country = args.country || 'UK';
+  const regLower = (args.region || '').toLowerCase();
+  const isAll =
+    !args.region || regLower.includes('all uk') || regLower.includes('all south africa');
+  const locClause = !isAll
+    ? ` "${args.region!.split('/')[0].trim()}"`
+    : country === 'ZA'
+    ? ' "South Africa"'
+    : ' "UK"';
+
+  const cleanSkills = (args.skills || [])
+    .map((s) => s.replace(/"/g, '').trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  const skillClause =
+    cleanSkills.length > 0 ? ` (${cleanSkills.map((s) => `"${s}"`).join(' OR ')})` : '';
+
+  return `site:linkedin.com/in "${cleanCompany}" ${roleClause}${skillClause}${locClause}`;
+}
+
+export function inferEmailFromPattern(
+  fullName: string,
+  emailPattern: string,
+  domain: string
+): string {
+  const cleanDomain = (domain || '')
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .split('/')[0]
+    .trim()
+    .toLowerCase();
+  if (!cleanDomain) return '';
+
+  const strippedName = (fullName || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-zA-Z\s'-]/g, ' ')
+    .trim();
+  const parts = strippedName
+    .split(/\s+/)
+    .map((p) => p.replace(/[^a-zA-Z]/g, '').toLowerCase())
+    .filter(Boolean);
+
+  if (parts.length === 0) return '';
+  // Skip generic role placeholders if no person name is known
+  const genericTerms = new Set([
+    'cto',
+    'vp',
+    'head',
+    'director',
+    'engineering',
+    'manager',
+    'talent',
+    'unidentified',
+    'unknown',
+    'leader',
+  ]);
+  if (parts.every((p) => genericTerms.has(p))) return '';
+
+  const first = parts[0];
+  const last = parts.length > 1 ? parts[parts.length - 1] : '';
+  const f = first.charAt(0);
+  const l = last.charAt(0);
+
+  const patternLower = (emailPattern || `{first}.{last}@${cleanDomain}`).toLowerCase();
+  const localTemplate = patternLower.includes('@')
+    ? patternLower.split('@')[0]
+    : patternLower;
+  const patternDomain = patternLower.includes('@')
+    ? patternLower.split('@')[1].replace(/[{}]/g, '').trim() || cleanDomain
+    : cleanDomain;
+
+  let local = '';
+  if (localTemplate.includes('{first}') && localTemplate.includes('{last}')) {
+    local = localTemplate
+      .replace(/\{first\}/g, first)
+      .replace(/\{last\}/g, last || first);
+  } else if (localTemplate.includes('{f}') && localTemplate.includes('{last}')) {
+    local = localTemplate
+      .replace(/\{f\}/g, f)
+      .replace(/\{last\}/g, last || first);
+  } else if (localTemplate.includes('{first}') && localTemplate.includes('{l}')) {
+    local = localTemplate
+      .replace(/\{first\}/g, first)
+      .replace(/\{l\}/g, l);
+  } else if (localTemplate.includes('{first}')) {
+    local = localTemplate.replace(/\{first\}/g, first);
+  } else if (localTemplate.includes('f.last') || localTemplate.includes('flast')) {
+    local = localTemplate.includes('.')
+      ? `${f}.${last || first}`
+      : `${f}${last || first}`;
+  } else {
+    local = last ? `${first}.${last}` : first;
+  }
+
+  local = local.replace(/^\.+|\.+$/g, '').replace(/\.{2,}/g, '.');
+  return local ? `${local}@${patternDomain}` : '';
 }
 
 function escapeCsvCell(val: unknown): string {

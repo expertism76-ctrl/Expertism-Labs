@@ -1,27 +1,141 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import {
+  CompanyDecisionMakerIntel,
+  CrmSyncRecord,
+  ExtractedDecisionMakerRecord,
   MARKET_META,
   MarketCountry,
   MarketMapCompany,
+  MarketMapPreset,
   MarketMapSearchParams,
   SavedMarketMap,
   SweepMetadata,
+  ZohoCrmSettings,
 } from '../types/marketMap';
 import { exportCompaniesToCsv } from '../utils/marketMapUtils';
+import {
+  buildZohoCrmPayload,
+  clearZohoCrmSettings,
+  dispatchZohoWebhook,
+  readZohoCrmSettings,
+  saveZohoCrmSettings,
+} from '../utils/crmWebhook';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+
+import { buildDefaultMarketPresets } from '../data/defaultPresets';
 
 const STORAGE_MAPS_KEY = 'expertism_saved_market_maps_v1';
 const STORAGE_ACTIVE_ID_KEY = 'expertism_active_market_map_id_v1';
 const STORAGE_DNP_KEY = 'expertism_client_dnp_keys_v1';
+const STORAGE_DM_INTEL_KEY = 'expertism_dm_xray_intel_v1';
+const STORAGE_CRM_SENT_KEY = 'expertism_crm_sent_companies_v1';
+const STORAGE_PRESETS_KEY = 'expertism_market_presets_v1';
+const STORAGE_PRESETS_INIT_KEY = 'expertism_market_presets_initialized_v1';
+const STORAGE_PRESETS_DELETED_BUILTIN_KEY = 'expertism_deleted_builtin_presets_v1';
+const STORAGE_ACTIVE_PRESET_ID_KEY = 'expertism_active_preset_id_v1';
+
+export interface BulkCrmProgress {
+  active: boolean;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  currentCompanyName: string | null;
+  summaryMessage: string | null;
+}
+
+export const MASTER_ALL_PRESETS_ID = '__master_all_presets__';
+export const CATEGORY_PRESET_PREFIX = '__category_preset__::';
 
 const DEFAULT_PARAMS: MarketMapSearchParams = {
   country: 'UK',
-  regions: ['London'],
-  primaryTitles: ['Java Developer'],
-  skills: ['Spring Boot', 'AWS', 'Kafka'],
+  regions: ['All UK'],
+  primaryTitles: ['Backend Software Engineer'],
+  skills: [
+    'Java / Spring Boot',
+    'C# / .NET Core',
+    'Go',
+    'Node.js / TypeScript',
+    'Python',
+    'PostgreSQL',
+    'MySQL',
+    'MongoDB',
+    'Redis',
+    'REST / gRPC',
+    'Git',
+    'Docker',
+  ],
+  skillsInputMode: 'tags',
   seniority: 'Senior',
 };
+
+const LEGACY_STARTER_IDS = new Set([
+  'preset-starter-london-java',
+  'preset-starter-manchester-platform',
+  'preset-starter-uk-python-ai',
+  'builtin-uk-ta-tech-recruitment-delivery-onboarding',
+]);
+
+function readDeletedBuiltinIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PRESETS_DELETED_BUILTIN_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadInitialPresets(): MarketMapPreset[] {
+  const defaults = buildDefaultMarketPresets();
+  try {
+    const deletedSet = new Set(readDeletedBuiltinIds());
+    const raw = localStorage.getItem(STORAGE_PRESETS_KEY);
+    const existing: MarketMapPreset[] = raw ? (JSON.parse(raw) as MarketMapPreset[]) : [];
+    const validExisting = Array.isArray(existing)
+      ? existing.filter((p) => p && typeof p.id === 'string' && !LEGACY_STARTER_IDS.has(p.id))
+      : [];
+
+    const existingById = new Map(validExisting.map((p) => [p.id, p]));
+    const mergedBuiltIns: MarketMapPreset[] = [];
+    for (const def of defaults) {
+      if (deletedSet.has(def.id)) continue;
+      const saved = existingById.get(def.id);
+      if (saved) {
+        mergedBuiltIns.push({
+          ...def,
+          ...saved,
+          vertical: saved.vertical || def.vertical,
+          isBuiltIn: true,
+          params: {
+            ...def.params,
+            ...saved.params,
+            roleSkillMatrix:
+              saved.params?.roleSkillMatrix || def.params.roleSkillMatrix,
+          },
+          activeExpandedTitles:
+            saved.activeExpandedTitles || def.activeExpandedTitles,
+        });
+        existingById.delete(def.id);
+      } else {
+        mergedBuiltIns.push(def);
+      }
+    }
+
+    const customPresets = validExisting.filter(
+      (p) => !defaults.some((d) => d.id === p.id)
+    );
+    const merged = [...customPresets, ...mergedBuiltIns];
+
+    localStorage.setItem(STORAGE_PRESETS_INIT_KEY, 'true');
+    localStorage.setItem(STORAGE_PRESETS_KEY, JSON.stringify(merged));
+    return merged;
+  } catch {
+    return defaults;
+  }
+}
 
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
@@ -36,31 +150,310 @@ function readStorageJson<T>(key: string, fallback: T): T {
 function buildFallbackExpandedTitles(primaryTitles: string[]): string[] {
   const base = primaryTitles.map((t) => t.trim()).filter(Boolean);
   const seed = (base[0] || 'Software Engineer').toLowerCase();
+  const joinedLower = base.join(' ').toLowerCase();
   const extras =
-    seed.includes('java') || seed.includes('jvm')
+    joinedLower.includes('recruiter') ||
+    joinedLower.includes('talent partner') ||
+    joinedLower.includes('sourcer') ||
+    joinedLower.includes('onboarding') ||
+    joinedLower.includes('recops') ||
+    joinedLower.includes('talent delivery')
       ? [
-          'Java Developer',
-          'Senior Java Engineer',
-          'Java Software Engineer',
-          'Backend Software Engineer (JVM)',
-          'JVM Engineer',
-          'Java / Kotlin Engineer',
-          'Distributed Systems Engineer',
-          'Platform Engineer (Java)',
-          'Microservices Software Engineer',
-          'Principal Java Developer',
+          'Technical / IT Recruiter',
+          'Talent Partner (Embedded / Strategic TA)',
+          'Internal Recruiter (In-House Corporate TA)',
+          'Recruitment / Talent Delivery Manager',
+          'Onboarding Specialist (People / Tech Onboarding)',
+          'Technical Sourcer / Talent Researcher',
+          'Recruitment Operations (RecOps) Specialist',
+          'Hiring Manager / Engineering Lead (Interviewing & Calibration Role)',
+          'Head of Talent Acquisition',
         ]
-      : seed.includes('python') || seed.includes('ml') || seed.includes('ai')
+      : seed.includes('enterprise architect') || seed.includes('digital transformation architect')
       ? [
-          'Python Developer',
-          'Senior Python Engineer',
-          'Backend Engineer (Python)',
-          'Machine Learning Engineer',
-          'AI Systems Engineer',
-          'Data Platform Engineer',
+          'Enterprise Architect',
+          'Digital Transformation Architect',
+          'Chief Architect',
+          'Principal Enterprise Architect',
+          'Cloud & Enterprise Architect',
+          'Business & Technology Architect',
+          'TOGAF Enterprise Architect',
+        ]
+      : seed.includes('programme') || seed.includes('delivery manager')
+      ? [
+          'Digital Transformation Programme Manager',
+          'Technical Delivery Manager',
+          'Engineering Delivery Manager',
+          'Head of Delivery',
+          'Agile Programme Manager',
+          'IT Transformation Manager',
+          'Senior Technical Project Manager',
+        ]
+      : seed.includes('erp') || seed.includes('crm') || seed.includes('sap') || seed.includes('salesforce')
+      ? [
+          'SAP S/4HANA Consultant',
+          'Salesforce Technical Consultant',
+          'Microsoft Dynamics 365 Consultant',
+          'ERP Solutions Architect',
+          'CRM Technical Lead',
+          'Salesforce Platform Developer',
+          'SAP ABAP / Fiori Developer',
+        ]
+      : seed.includes('business analyst') || seed.includes('systems analyst')
+      ? [
+          'Technical Business Analyst',
+          'Digital Systems Analyst',
+          'Lead Business Analyst',
+          'Senior Systems Analyst',
+          'Agile Business Analyst',
+          'API / Integration Business Analyst',
+        ]
+      : seed.includes('product owner') || seed.includes('product manager')
+      ? [
+          'Technical Product Manager',
+          'Digital Product Owner',
+          'Senior Product Manager',
+          'Platform Product Manager',
+          'Lead Product Owner',
+          'API / Data Product Manager',
+        ]
+      : seed.includes('frontend')
+      ? [
+          'Frontend Software Engineer',
+          'Senior Frontend Developer',
+          'React / TypeScript Engineer',
+          'UI Software Engineer',
+          'Web Application Engineer',
+          'Lead Frontend Engineer',
+          'Principal Frontend Engineer',
+        ]
+      : seed.includes('full-stack') || seed.includes('full stack')
+      ? [
+          'Full-Stack Software Engineer',
+          'Senior Full Stack Developer',
+          'Product Software Engineer',
+          'TypeScript Full Stack Engineer',
+          'Lead Full Stack Engineer',
+          'Staff Full-Stack Engineer',
+        ]
+      : seed.includes('mobile') || seed.includes('ios') || seed.includes('android')
+      ? [
+          'Mobile Application Developer',
+          'Senior iOS Engineer (Swift)',
+          'Senior Android Engineer (Kotlin)',
+          'React Native Developer',
+          'Flutter Mobile Engineer',
+          'Lead Mobile Engineer',
+        ]
+      : seed.includes('sdet') || seed.includes('qa automation')
+      ? [
+          'SDET',
+          'QA Automation Engineer',
+          'Software Engineer in Test',
+          'Principal QA Engineer',
+          'Test Automation Architect',
+          'Quality Engineering Lead',
+        ]
+      : seed.includes('solutions') || seed.includes('software architect')
+      ? [
+          'Solutions Architect',
+          'Software Architect',
+          'Principal Systems Architect',
+          'Cloud Solutions Architect',
+          'Distributed Systems Architect',
+          'Staff Architecture Lead',
+        ]
+      : seed.includes('analytics engineer')
+      ? [
+          'Analytics Engineer',
+          'Senior dbt Engineer',
+          'BI & Analytics Engineer',
+          'Data Warehouse Engineer',
+          'Lead Analytics Engineer',
+        ]
+      : seed.includes('data analyst') || seed.includes('bi')
+      ? [
+          'Data Analyst',
+          'Business Intelligence Developer',
+          'Senior Power BI Developer',
+          'Looker / Tableau Developer',
+          'Lead BI Analyst',
+          'Product Data Analyst',
+        ]
+      : seed.includes('data architect')
+      ? [
+          'Data Architect',
+          'Principal Data Architect',
+          'Cloud Data Architect',
+          'Enterprise Data Architect',
+          'Lakehouse Architect',
+          'Head of Data Architecture',
+        ]
+      : seed.includes('dba') || seed.includes('database')
+      ? [
+          'Database Administrator (DBA)',
+          'Database Reliability Engineer (DBRE)',
+          'Senior PostgreSQL DBA',
+          'SQL Server DBA',
+          'Principal Database Engineer',
+          'Cloud Data Platform DBA',
+        ]
+      : seed.includes('data engineer')
+      ? [
+          'Data Engineer',
+          'Senior Data Engineer',
+          'Cloud Data Platform Engineer',
+          'Databricks / Spark Engineer',
+          'Snowflake Data Engineer',
+          'Lead Data Engineer',
+          'Staff Data Engineer',
+        ]
+      : seed.includes('mlops')
+      ? [
           'MLOps Engineer',
-          'Distributed Systems Engineer',
-          'Staff Python Engineer',
+          'Senior ML Platform Engineer',
+          'AI Infrastructure & MLOps Engineer',
+          'Machine Learning Infrastructure Engineer',
+          'Lead MLOps Engineer',
+        ]
+      : seed.includes('computer vision') || seed.includes('nlp')
+      ? [
+          'Computer Vision Engineer',
+          'NLP Engineer',
+          'Applied Deep Learning Engineer',
+          'Research Engineer (CV / NLP)',
+          'Multimodal AI Engineer',
+        ]
+      : seed.includes('data scientist')
+      ? [
+          'Data Scientist',
+          'Senior Data Scientist',
+          'Applied Scientist',
+          'Decision Scientist',
+          'Principal Data Scientist',
+          'Quantitative Data Scientist',
+        ]
+      : seed.includes('machine learning') || seed.includes('mle')
+      ? [
+          'Machine Learning Engineer',
+          'Senior ML Engineer',
+          'Applied ML Engineer',
+          'Staff Machine Learning Engineer',
+          'Production ML Systems Engineer',
+        ]
+      : seed.includes('rpa') || seed.includes('process automation')
+      ? [
+          'RPA Developer',
+          'Intelligent Automation Engineer',
+          'UiPath Lead Developer',
+          'Blue Prism Engineer',
+          'Power Automate Developer',
+        ]
+      : seed.includes('workflow') || seed.includes('low-code')
+      ? [
+          'Workflow Automation Engineer',
+          'Low-Code Automation Developer',
+          'n8n / Integration Engineer',
+          'Business Systems Automation Engineer',
+          'RevOps / AI Workflow Engineer',
+        ]
+      : seed.includes('devsecops')
+      ? [
+          'DevSecOps Engineer',
+          'Senior Security Automation Engineer',
+          'CI/CD Security Engineer',
+          'Platform Security Engineer',
+          'Lead DevSecOps Engineer',
+        ]
+      : seed.includes('cloud security')
+      ? [
+          'Cloud Security Engineer',
+          'Cloud Security Developer',
+          'AWS / Azure Security Engineer',
+          'Senior Cloud Infrastructure Security Engineer',
+          'Principal Cloud Security Engineer',
+        ]
+      : seed.includes('appsec') || seed.includes('application security')
+      ? [
+          'Application Security Engineer',
+          'Product Security Engineer',
+          'Senior AppSec Engineer',
+          'Lead Software Security Engineer',
+          'API Security Engineer',
+        ]
+      : seed.includes('penetration') || seed.includes('offensive')
+      ? [
+          'Penetration Tester',
+          'Offensive Security Engineer',
+          'Red Team Operator',
+          'Senior Security Consultant (CREST)',
+          'Principal Ethical Hacker',
+        ]
+      : seed.includes('soc') || seed.includes('detection') || seed.includes('incident response')
+      ? [
+          'Detection Engineer',
+          'SOC Analyst (Tier 2 / Tier 3)',
+          'Incident Response Engineer',
+          'Threat Hunting & SIEM Engineer',
+          'Security Operations Lead',
+        ]
+      : seed.includes('cyber security architect') || seed.includes('security architect')
+      ? [
+          'Cyber Security Architect',
+          'Principal Security Architect',
+          'Enterprise Security Architect',
+          'Zero Trust Cloud Security Architect',
+          'Head of Security Architecture',
+        ]
+      : seed.includes('llm') || seed.includes('fine-tuning') || seed.includes('foundation model')
+      ? [
+          'LLM Engineer',
+          'Foundation Model Engineer',
+          'Post-Training / Fine-Tuning Engineer',
+          'Applied LLM Research Engineer',
+          'Generative AI Model Engineer',
+        ]
+      : seed.includes('agent') || seed.includes('orchestration')
+      ? [
+          'AI Agent Engineer',
+          'Agentic Systems Engineer',
+          'LLM Orchestration Engineer',
+          'Multi-Agent Systems Developer',
+          'Applied AI Automation Engineer',
+        ]
+      : seed.includes('inference') || seed.includes('ai platform')
+      ? [
+          'AI Platform Engineer',
+          'ML / LLM Inference Engineer',
+          'GPU Infrastructure Engineer',
+          'AI Systems & Serving Engineer',
+          'Principal AI Infrastructure Engineer',
+        ]
+      : seed.includes('evaluation') || seed.includes('guardrails') || seed.includes('safety')
+      ? [
+          'AI Evaluation Engineer',
+          'AI Safety & Guardrails Engineer',
+          'LLM Quality & Red Team Engineer',
+          'Responsible AI Engineer',
+          'Model Evaluation Lead',
+        ]
+      : seed.includes('ai engineer') || seed.includes('generative ai')
+      ? [
+          'AI Engineer',
+          'Generative AI Developer',
+          'Applied AI Software Engineer',
+          'Senior RAG / LLM Engineer',
+          'Lead AI Product Engineer',
+        ]
+      : seed.includes('java') || seed.includes('jvm') || seed.includes('backend')
+      ? [
+          'Backend Software Engineer',
+          'Senior Backend Engineer',
+          'Java / Spring Boot Engineer',
+          'Go / Distributed Systems Engineer',
+          '.NET Core Backend Engineer',
+          'Node.js / TypeScript Backend Engineer',
+          'Principal Backend Engineer',
         ]
       : seed.includes('platform') || seed.includes('devops') || seed.includes('sre')
       ? [
@@ -70,8 +463,6 @@ function buildFallbackExpandedTitles(primaryTitles: string[]): string[] {
           'Cloud Infrastructure Engineer',
           'Kubernetes Platform Engineer',
           'Staff Infrastructure Engineer',
-          'Cloud Reliability Engineer',
-          'Principal Platform Architect',
         ]
       : [
           'Software Engineer',
@@ -82,10 +473,12 @@ function buildFallbackExpandedTitles(primaryTitles: string[]): string[] {
           'Principal Software Engineer',
           'Platform Engineer',
           'Engineering Lead',
-          'Distributed Systems Engineer',
         ];
 
-  return Array.from(new Set([...base, ...extras])).slice(0, 12);
+  if (base.length >= 4) {
+    return Array.from(new Set(base)).slice(0, 60);
+  }
+  return Array.from(new Set([...base, ...extras])).slice(0, Math.max(12, base.length));
 }
 
 export function useMarketMapper() {
@@ -101,24 +494,48 @@ export function useMarketMapper() {
   const [clientDnpKeys, setClientDnpKeys] = useState<string[]>(() =>
     readStorageJson<string[]>(STORAGE_DNP_KEY, [])
   );
+  const [decisionMakerIntelByCompany, setDecisionMakerIntelByCompany] = useState<
+    Record<string, CompanyDecisionMakerIntel>
+  >(() => readStorageJson<Record<string, CompanyDecisionMakerIntel>>(STORAGE_DM_INTEL_KEY, {}));
+
+  const [presets, setPresets] = useState<MarketMapPreset[]>(() => loadInitialPresets());
+  const [deletedBuiltinIds, setDeletedBuiltinIds] = useState<string[]>(() =>
+    readDeletedBuiltinIds()
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(() => {
+    try {
+      const initial = loadInitialPresets();
+      const stored = localStorage.getItem(STORAGE_ACTIVE_PRESET_ID_KEY);
+      if (stored && initial.some((p) => p.id === stored)) return stored;
+      const preferred =
+        initial.find((p) => p.id === 'builtin-backend-software-engineer') || initial[0];
+      return preferred?.id ?? null;
+    } catch {
+      return null;
+    }
+  });
 
   const activeMap = useMemo(
     () => savedMaps.find((m) => m.id === activeMapId) || null,
     [savedMaps, activeMapId]
   );
 
-  const [params, setParams] = useState<MarketMapSearchParams>(() =>
-    activeMap?.params
-      ? { ...activeMap.params, country: activeMap.params.country || 'UK' }
-      : DEFAULT_PARAMS
-  );
+  const [params, setParams] = useState<MarketMapSearchParams>(() => {
+    if (activeMap?.params) {
+      return { ...activeMap.params, country: activeMap.params.country || 'UK' };
+    }
+    const initialPreset = presets.find((p) => p.id === activePresetId);
+    return initialPreset ? { ...initialPreset.params } : DEFAULT_PARAMS;
+  });
   const [expandedTitles, setExpandedTitles] = useState<string[]>(
-    () => activeMap?.expandedTitles || buildFallbackExpandedTitles(DEFAULT_PARAMS.primaryTitles)
+    () =>
+      activeMap?.expandedTitles ||
+      buildFallbackExpandedTitles(params.primaryTitles)
   );
   const [activeExpandedTitles, setActiveExpandedTitles] = useState<string[]>(
     () =>
       activeMap?.activeExpandedTitles ||
-      buildFallbackExpandedTitles(DEFAULT_PARAMS.primaryTitles)
+      buildFallbackExpandedTitles(params.primaryTitles)
   );
 
   const [isExpanding, setIsExpanding] = useState(false);
@@ -126,6 +543,22 @@ export function useMarketMapper() {
   const [isDeepening, setIsDeepening] = useState(false);
   const [isSyncingSupabase, setIsSyncingSupabase] = useState(false);
   const [mapError, setMapError] = useState<string | null>(null);
+
+  const [crmSettings, setCrmSettings] = useState<ZohoCrmSettings>(() => readZohoCrmSettings());
+  const [crmSentByCompany, setCrmSentByCompany] = useState<Record<string, CrmSyncRecord>>(() =>
+    readStorageJson<Record<string, CrmSyncRecord>>(STORAGE_CRM_SENT_KEY, {})
+  );
+  const [sendingCrmKeys, setSendingCrmKeys] = useState<Record<string, boolean>>({});
+  const [bulkCrmProgress, setBulkCrmProgress] = useState<BulkCrmProgress>({
+    active: false,
+    total: 0,
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    currentCompanyName: null,
+    summaryMessage: null,
+  });
+  const cancelBulkCrmRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -151,6 +584,51 @@ export function useMarketMapper() {
       // Ignore
     }
   }, [clientDnpKeys]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DM_INTEL_KEY, JSON.stringify(decisionMakerIntelByCompany));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [decisionMakerIntelByCompany]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CRM_SENT_KEY, JSON.stringify(crmSentByCompany));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [crmSentByCompany]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_PRESETS_INIT_KEY, 'true');
+      localStorage.setItem(STORAGE_PRESETS_KEY, JSON.stringify(presets));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [presets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_PRESETS_DELETED_BUILTIN_KEY,
+        JSON.stringify(deletedBuiltinIds)
+      );
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [deletedBuiltinIds]);
+
+  useEffect(() => {
+    try {
+      if (activePresetId) localStorage.setItem(STORAGE_ACTIVE_PRESET_ID_KEY, activePresetId);
+      else localStorage.removeItem(STORAGE_ACTIVE_PRESET_ID_KEY);
+    } catch {
+      // Ignore
+    }
+  }, [activePresetId]);
 
   const dnpKeySet = useMemo(() => new Set(clientDnpKeys), [clientDnpKeys]);
 
@@ -181,6 +659,10 @@ export function useMarketMapper() {
             country: target.country || 'UK',
             jobTitles: target.primaryTitles,
             skills: target.skills,
+            skillsBoolean:
+              target.skillsInputMode === 'boolean' || Boolean(target.skillsBoolean?.trim())
+                ? target.skillsBoolean
+                : undefined,
             seniority: target.seniority,
             regions: target.regions,
           }),
@@ -232,7 +714,10 @@ export function useMarketMapper() {
   );
 
   const mapFullMarket = useCallback(
-    async (overrideParams?: MarketMapSearchParams) => {
+    async (
+      overrideParams?: MarketMapSearchParams,
+      overrideActiveExpandedTitles?: string[]
+    ) => {
       const rawParams = overrideParams || params;
       const country: MarketCountry = rawParams.country || 'UK';
       const searchParams: MarketMapSearchParams = { ...rawParams, country };
@@ -251,8 +736,18 @@ export function useMarketMapper() {
       setMapError(null);
 
       try {
-        // Step 1: Expand job titles dynamically if primary titles changed or empty
-        const expandedList = await expandTitles(searchParams);
+        // Step 1: Expand job titles dynamically unless caller supplied preset expanded pills
+        const expandedList =
+          overrideActiveExpandedTitles && overrideActiveExpandedTitles.length > 0
+            ? overrideActiveExpandedTitles
+            : await expandTitles(searchParams);
+
+        if (overrideActiveExpandedTitles && overrideActiveExpandedTitles.length > 0) {
+          setExpandedTitles((prev) =>
+            Array.from(new Set([...overrideActiveExpandedTitles, ...prev]))
+          );
+          setActiveExpandedTitles(overrideActiveExpandedTitles);
+        }
 
         // Step 2: Execute multi-segment parallel sweep
         const res = await fetch('/api/market-map/sweep', {
@@ -264,6 +759,11 @@ export function useMarketMapper() {
             primaryTitles: searchParams.primaryTitles,
             expandedTitles: expandedList,
             skills: searchParams.skills,
+            skillsBoolean:
+              searchParams.skillsInputMode === 'boolean' || Boolean(searchParams.skillsBoolean?.trim())
+                ? searchParams.skillsBoolean
+                : undefined,
+            roleSkillMatrix: searchParams.roleSkillMatrix,
             seniority: searchParams.seniority,
             excludeCompanies: [],
             isDeepen: false,
@@ -284,7 +784,11 @@ export function useMarketMapper() {
         const companies = applyDnpFlags(payload.companies || []);
         const nowIso = new Date().toISOString();
         const regionTitle = searchParams.regions.slice(0, 2).join(', ');
-        const mapName = `${meta.shortLabel} · ${searchParams.primaryTitles[0]} · ${regionTitle}${
+        const titleLabel =
+          searchParams.primaryTitles.length > 2
+            ? `${searchParams.primaryTitles[0]} +${searchParams.primaryTitles.length - 1} roles`
+            : searchParams.primaryTitles.join(' & ');
+        const mapName = `${meta.shortLabel} · ${titleLabel} · ${regionTitle}${
           searchParams.regions.length > 2 ? ` +${searchParams.regions.length - 2}` : ''
         }`;
 
@@ -351,6 +855,12 @@ export function useMarketMapper() {
           primaryTitles: activeMap.params.primaryTitles,
           expandedTitles: activeExpandedTitles,
           skills: activeMap.params.skills,
+          skillsBoolean:
+            activeMap.params.skillsInputMode === 'boolean' ||
+            Boolean(activeMap.params.skillsBoolean?.trim())
+              ? activeMap.params.skillsBoolean
+              : undefined,
+          roleSkillMatrix: activeMap.params.roleSkillMatrix,
           seniority: activeMap.params.seniority,
           excludeCompanies: existingNames,
           isDeepen: true,
@@ -480,6 +990,96 @@ export function useMarketMapper() {
     });
   }, []);
 
+  const saveCompanyDmIntel = useCallback(
+    (companyKey: string, intel: CompanyDecisionMakerIntel) => {
+      setDecisionMakerIntelByCompany((prev) => ({
+        ...prev,
+        [companyKey]: intel,
+      }));
+    },
+    []
+  );
+
+  const updateCompanyDmIntelMeta = useCallback(
+    (
+      companyKey: string,
+      patch: Partial<Pick<CompanyDecisionMakerIntel, 'companyOutreachNotes' | 'preferredChannel'>>
+    ) => {
+      setDecisionMakerIntelByCompany((prev) => {
+        const existing = prev[companyKey];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [companyKey]: { ...existing, ...patch },
+        };
+      });
+    },
+    []
+  );
+
+  const updateDecisionMakerField = useCallback(
+    (companyKey: string, recordId: string, patch: Partial<ExtractedDecisionMakerRecord>) => {
+      setDecisionMakerIntelByCompany((prev) => {
+        const existing = prev[companyKey];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [companyKey]: {
+            ...existing,
+            decisionMakers: existing.decisionMakers.map((dm) =>
+              dm.id === recordId ? { ...dm, ...patch } : dm
+            ),
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const addDecisionMakerRecord = useCallback(
+    (companyKey: string, record: ExtractedDecisionMakerRecord) => {
+      setDecisionMakerIntelByCompany((prev) => {
+        const existing = prev[companyKey];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [companyKey]: {
+            ...existing,
+            decisionMakers: [record, ...existing.decisionMakers],
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const updateCompanyRecord = useCallback(
+    (companyKey: string, patch: Partial<MarketMapCompany>) => {
+      const nowIso = new Date().toISOString();
+      setSavedMaps((prev) =>
+        prev.map((m) => {
+          const hasMatch = m.companies.some((c) => c.normalizedKey === companyKey);
+          if (!hasMatch) return m;
+          return {
+            ...m,
+            updatedAtUtc: nowIso,
+            companies: m.companies.map((c) =>
+              c.normalizedKey === companyKey
+                ? {
+                    ...c,
+                    ...patch,
+                    normalizedKey: c.normalizedKey,
+                    id: c.id,
+                  }
+                : c
+            ),
+          };
+        })
+      );
+    },
+    []
+  );
+
   const selectSavedMap = useCallback(
     (id: string) => {
       const target = savedMaps.find((m) => m.id === id);
@@ -581,6 +1181,511 @@ export function useMarketMapper() {
     }
   }, [activeMap, activeCompanies]);
 
+  const buildAggregatedPresetParams = useCallback(
+    (sourcePresets: MarketMapPreset[]) => {
+      const currentCountry: MarketCountry = params.country || 'UK';
+      const meta = MARKET_META[currentCountry];
+      const activeRegions =
+        params.regions.length > 0 ? [...params.regions] : [meta.allRegion];
+
+      const titlesSet = new Set<string>();
+      const skillsSet = new Set<string>();
+      const expandedSet = new Set<string>();
+      const matrixByRole = new Map<string, Set<string>>();
+      const seniorities = new Set<string>();
+
+      for (const p of sourcePresets) {
+        seniorities.add(p.params.seniority);
+        for (const t of p.params.primaryTitles) {
+          const clean = t.trim();
+          if (clean) {
+            titlesSet.add(clean);
+            expandedSet.add(clean);
+          }
+        }
+        for (const t of p.activeExpandedTitles || []) {
+          const clean = t.trim();
+          if (clean) expandedSet.add(clean);
+        }
+        for (const s of p.params.skills) {
+          const clean = s.trim();
+          if (clean) skillsSet.add(clean);
+        }
+        if (p.params.roleSkillMatrix && p.params.roleSkillMatrix.length > 0) {
+          for (const entry of p.params.roleSkillMatrix) {
+            const roleKey = entry.roleTitle.trim();
+            if (!roleKey) continue;
+            const set = matrixByRole.get(roleKey) || new Set<string>();
+            for (const sk of entry.nonNegotiableSkills) {
+              if (sk.trim()) set.add(sk.trim());
+            }
+            matrixByRole.set(roleKey, set);
+          }
+        } else {
+          for (const t of p.params.primaryTitles) {
+            const roleKey = t.trim();
+            if (!roleKey) continue;
+            const set = matrixByRole.get(roleKey) || new Set<string>();
+            for (const sk of p.params.skills) {
+              if (sk.trim()) set.add(sk.trim());
+            }
+            matrixByRole.set(roleKey, set);
+          }
+        }
+      }
+
+      const primaryTitles = Array.from(titlesSet);
+      const skills = Array.from(skillsSet);
+      const expanded = Array.from(expandedSet);
+      const roleSkillMatrix = Array.from(matrixByRole.entries()).map(
+        ([roleTitle, set]) => ({
+          roleTitle,
+          nonNegotiableSkills: Array.from(set),
+        })
+      );
+
+      const resolvedSeniority =
+        seniorities.size === 1
+          ? (Array.from(seniorities)[0] as MarketMapSearchParams['seniority'])
+          : ('All Levels' as const);
+
+      const aggregatedParams: MarketMapSearchParams = {
+        country: currentCountry,
+        regions: activeRegions,
+        primaryTitles,
+        skills,
+        skillsInputMode: 'tags',
+        skillsBoolean: undefined,
+        seniority: resolvedSeniority,
+        roleSkillMatrix: roleSkillMatrix.length > 0 ? roleSkillMatrix : undefined,
+      };
+
+      const pills = expanded.length > 0 ? expanded : primaryTitles;
+      return { aggregatedParams, pills };
+    },
+    [params.country, params.regions]
+  );
+
+  const applyAllPresetsAsOne = useCallback(
+    (autoRun = false) => {
+      if (presets.length === 0) {
+        toast.error('No saved presets available to combine.');
+        return;
+      }
+      const { aggregatedParams, pills } = buildAggregatedPresetParams(presets);
+      setActivePresetId(MASTER_ALL_PRESETS_ID);
+      setParams(aggregatedParams);
+      setExpandedTitles(pills);
+      setActiveExpandedTitles(pills);
+
+      if (autoRun) {
+        void mapFullMarket(aggregatedParams, pills);
+      } else {
+        toast.info(
+          `Loaded all ${presets.length} presets as one master map (${aggregatedParams.primaryTitles.length} job titles)`
+        );
+      }
+    },
+    [presets, buildAggregatedPresetParams, mapFullMarket]
+  );
+
+  const applyVerticalCategory = useCallback(
+    (vertical: string, autoRun = false) => {
+      const matching = presets.filter((p) => (p.vertical || 'Custom') === vertical);
+      if (matching.length === 0) {
+        toast.error(`No presets found in "${vertical}".`);
+        return;
+      }
+      const { aggregatedParams, pills } = buildAggregatedPresetParams(matching);
+      setActivePresetId(`${CATEGORY_PRESET_PREFIX}${vertical}`);
+      setParams(aggregatedParams);
+      setExpandedTitles(pills);
+      setActiveExpandedTitles(pills);
+
+      if (autoRun) {
+        void mapFullMarket(aggregatedParams, pills);
+      } else {
+        toast.info(
+          `Loaded "${vertical}" category (${aggregatedParams.primaryTitles.length} job titles, ${aggregatedParams.skills.length} skills)`
+        );
+      }
+    },
+    [presets, buildAggregatedPresetParams, mapFullMarket]
+  );
+
+  const applyPreset = useCallback(
+    (presetId: string, autoRun = false) => {
+      if (presetId === MASTER_ALL_PRESETS_ID) {
+        applyAllPresetsAsOne(autoRun);
+        return;
+      }
+      if (presetId.startsWith(CATEGORY_PRESET_PREFIX)) {
+        const verticalName = presetId.slice(CATEGORY_PRESET_PREFIX.length);
+        applyVerticalCategory(verticalName, autoRun);
+        return;
+      }
+
+      const target = presets.find((p) => p.id === presetId);
+      if (!target) return;
+
+      const normalizedParams: MarketMapSearchParams = {
+        ...target.params,
+        country: target.params.country || 'UK',
+        regions: [...target.params.regions],
+        primaryTitles: [...target.params.primaryTitles],
+        skills: [...target.params.skills],
+        skillsBoolean: target.params.skillsBoolean,
+        skillsInputMode:
+          target.params.skillsInputMode ||
+          (target.params.skillsBoolean?.trim() ? 'boolean' : 'tags'),
+        roleSkillMatrix: target.params.roleSkillMatrix
+          ? target.params.roleSkillMatrix.map((r) => ({
+              roleTitle: r.roleTitle,
+              nonNegotiableSkills: [...r.nonNegotiableSkills],
+            }))
+          : undefined,
+      };
+
+      setActivePresetId(target.id);
+      setParams(normalizedParams);
+
+      const savedPills =
+        target.activeExpandedTitles && target.activeExpandedTitles.length > 0
+          ? [...target.activeExpandedTitles]
+          : null;
+
+      if (savedPills) {
+        const merged =
+          savedPills.length >= 6
+            ? savedPills
+            : Array.from(
+                new Set([
+                  ...savedPills,
+                  ...buildFallbackExpandedTitles(normalizedParams.primaryTitles),
+                ])
+              ).slice(0, Math.max(14, savedPills.length));
+        setExpandedTitles(merged);
+        setActiveExpandedTitles(savedPills);
+      } else {
+        const fallback = buildFallbackExpandedTitles(normalizedParams.primaryTitles);
+        setExpandedTitles(fallback);
+        setActiveExpandedTitles(fallback);
+      }
+
+      if (autoRun) {
+        void mapFullMarket(normalizedParams, savedPills || undefined);
+      } else {
+        toast.info(`Loaded preset "${target.name}"`);
+      }
+    },
+    [presets, mapFullMarket, applyAllPresetsAsOne, applyVerticalCategory]
+  );
+
+  const createPreset = useCallback(
+    (
+      name: string,
+      includeExpandedTitles = true,
+      vertical = 'Custom'
+    ): MarketMapPreset | null => {
+      const cleanName = name.trim();
+      if (!cleanName) {
+        toast.error('Enter a preset name before saving.');
+        return null;
+      }
+
+      const nowIso = new Date().toISOString();
+      const newPreset: MarketMapPreset = {
+        id: `preset-${Date.now()}`,
+        name: cleanName,
+        vertical: vertical.trim() || 'Custom',
+        isBuiltIn: false,
+        params: {
+          country: params.country || 'UK',
+          regions: [...params.regions],
+          primaryTitles: [...params.primaryTitles],
+          skills: [...params.skills],
+          skillsBoolean:
+            params.skillsInputMode === 'boolean' ? params.skillsBoolean : undefined,
+          skillsInputMode: params.skillsInputMode || 'tags',
+          seniority: params.seniority,
+          ...(params.roleSkillMatrix
+            ? {
+                roleSkillMatrix: params.roleSkillMatrix.map((r) => ({
+                  roleTitle: r.roleTitle,
+                  nonNegotiableSkills: [...r.nonNegotiableSkills],
+                })),
+              }
+            : {}),
+        },
+        activeExpandedTitles: includeExpandedTitles ? [...activeExpandedTitles] : undefined,
+        createdAtUtc: nowIso,
+        updatedAtUtc: nowIso,
+      };
+
+      setPresets((prev) => [newPreset, ...prev]);
+      setActivePresetId(newPreset.id);
+      toast.success(`Saved preset "${cleanName}"`);
+      return newPreset;
+    },
+    [params, activeExpandedTitles]
+  );
+
+  const updatePreset = useCallback(
+    (
+      id: string,
+      updates: {
+        name?: string;
+        vertical?: string;
+        overwriteWithCurrentParams?: boolean;
+        includeExpandedTitles?: boolean;
+      }
+    ) => {
+      const nowIso = new Date().toISOString();
+      setPresets((prev) =>
+        prev.map((p) => {
+          if (p.id !== id) return p;
+          const nextName =
+            updates.name !== undefined && updates.name.trim()
+              ? updates.name.trim()
+              : p.name;
+          const nextVertical =
+            updates.vertical !== undefined && updates.vertical.trim()
+              ? updates.vertical.trim()
+              : p.vertical;
+          return {
+            ...p,
+            name: nextName,
+            vertical: nextVertical,
+            params: updates.overwriteWithCurrentParams
+              ? {
+                  country: params.country || 'UK',
+                  regions: [...params.regions],
+                  primaryTitles: [...params.primaryTitles],
+                  skills: [...params.skills],
+                  skillsBoolean:
+                    params.skillsInputMode === 'boolean' ? params.skillsBoolean : undefined,
+                  skillsInputMode: params.skillsInputMode || 'tags',
+                  seniority: params.seniority,
+                  ...(params.roleSkillMatrix
+                    ? {
+                        roleSkillMatrix: params.roleSkillMatrix.map((r) => ({
+                          roleTitle: r.roleTitle,
+                          nonNegotiableSkills: [...r.nonNegotiableSkills],
+                        })),
+                      }
+                    : {}),
+                }
+              : p.params,
+            activeExpandedTitles: updates.overwriteWithCurrentParams
+              ? updates.includeExpandedTitles
+                ? [...activeExpandedTitles]
+                : undefined
+              : p.activeExpandedTitles,
+            updatedAtUtc: nowIso,
+          };
+        })
+      );
+      toast.success(
+        updates.overwriteWithCurrentParams
+          ? 'Updated preset name and search parameters.'
+          : 'Preset updated.'
+      );
+    },
+    [params, activeExpandedTitles]
+  );
+
+  const deletePreset = useCallback(
+    (id: string) => {
+      const target = presets.find((p) => p.id === id);
+      if (target?.isBuiltIn) {
+        setDeletedBuiltinIds((prev) =>
+          prev.includes(id) ? prev : [...prev, id]
+        );
+      }
+      setPresets((prev) => {
+        const remaining = prev.filter((p) => p.id !== id);
+        if (activePresetId === id) {
+          setActivePresetId(remaining[0]?.id ?? null);
+        }
+        return remaining;
+      });
+      toast.info(target ? `Deleted preset "${target.name}"` : 'Preset deleted.');
+    },
+    [presets, activePresetId]
+  );
+
+  const restoreBuiltInPresets = useCallback(() => {
+    const defaults = buildDefaultMarketPresets();
+    setDeletedBuiltinIds([]);
+    setPresets((prev) => {
+      const existingIds = new Set(prev.map((p) => p.id));
+      const missingDefaults = defaults.filter((d) => !existingIds.has(d.id));
+      return [...prev, ...missingDefaults];
+    });
+    toast.success('Restored all 34 built-in market presets.');
+  }, []);
+
+  const updateCrmSettings = useCallback((next: ZohoCrmSettings) => {
+    const saved = saveZohoCrmSettings(next);
+    setCrmSettings(saved);
+  }, []);
+
+  const resetCrmSettings = useCallback(() => {
+    const cleared = clearZohoCrmSettings();
+    setCrmSettings(cleared);
+  }, []);
+
+  const sendCompanyToCrm = useCallback(
+    async (
+      company: MarketMapCompany,
+      options?: { silentToast?: boolean; onMissingConfig?: () => void }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!crmSettings.webhookUrl.trim()) {
+        if (!options?.silentToast) {
+          toast.error('Zoho CRM Webhook URL is missing', {
+            description: 'Configure your Zoho CRM webhook in API Settings first.',
+          });
+        }
+        options?.onMissingConfig?.();
+        return { ok: false, error: 'Zoho CRM Webhook URL is not configured.' };
+      }
+
+      const key = company.normalizedKey;
+      setSendingCrmKeys((prev) => ({ ...prev, [key]: true }));
+      try {
+        const intel = decisionMakerIntelByCompany[key] || null;
+        const searchCtx = activeMap?.params || params;
+        const payload = buildZohoCrmPayload({
+          company,
+          intel,
+          searchParams: searchCtx,
+          settings: crmSettings,
+        });
+        const res = await dispatchZohoWebhook({ settings: crmSettings, payload });
+        if (!res.ok) {
+          if (!options?.silentToast) {
+            toast.error(`Failed to send ${company.companyName} to Zoho CRM`, {
+              description: res.error,
+            });
+          }
+          return { ok: false, error: res.error };
+        }
+
+        setCrmSentByCompany((prev) => ({
+          ...prev,
+          [key]: {
+            sentAtUtc: res.sentAt,
+            targetModule: crmSettings.targetModule,
+          },
+        }));
+
+        if (!options?.silentToast) {
+          toast.success(`Sent ${company.companyName} to Zoho CRM (${crmSettings.targetModule})`);
+        }
+        return { ok: true };
+      } finally {
+        setSendingCrmKeys((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [crmSettings, decisionMakerIntelByCompany, activeMap, params]
+  );
+
+  const bulkSendToCrm = useCallback(
+    async (
+      targetCompanies: MarketMapCompany[],
+      options?: { onMissingConfig?: () => void }
+    ) => {
+      if (targetCompanies.length === 0) {
+        toast.info('Select at least one company to send to Zoho CRM.');
+        return;
+      }
+      if (!crmSettings.webhookUrl.trim()) {
+        toast.error('Zoho CRM Webhook URL is missing', {
+          description: 'Open API Settings in the top bar to configure your Zoho CRM webhook.',
+        });
+        options?.onMissingConfig?.();
+        return;
+      }
+
+      cancelBulkCrmRef.current = false;
+      const total = targetCompanies.length;
+      let succeeded = 0;
+      let failed = 0;
+
+      setBulkCrmProgress({
+        active: true,
+        total,
+        completed: 0,
+        succeeded: 0,
+        failed: 0,
+        currentCompanyName: targetCompanies[0].companyName,
+        summaryMessage: null,
+      });
+
+      for (let i = 0; i < total; i += 1) {
+        if (cancelBulkCrmRef.current) break;
+        const comp = targetCompanies[i];
+        setBulkCrmProgress({
+          active: true,
+          total,
+          completed: i,
+          succeeded,
+          failed,
+          currentCompanyName: comp.companyName,
+          summaryMessage: null,
+        });
+
+        const res = await sendCompanyToCrm(comp, { silentToast: true });
+        if (res.ok) succeeded += 1;
+        else failed += 1;
+
+        setBulkCrmProgress({
+          active: true,
+          total,
+          completed: i + 1,
+          succeeded,
+          failed,
+          currentCompanyName: comp.companyName,
+          summaryMessage: null,
+        });
+      }
+
+      const wasCancelled = cancelBulkCrmRef.current;
+      const summary = wasCancelled
+        ? `Export stopped: ${succeeded} of ${total} sent to Zoho CRM (${crmSettings.targetModule})${
+            failed > 0 ? `, ${failed} failed` : ''
+          }.`
+        : `Completed: Sent ${succeeded} of ${total} companies to Zoho CRM (${crmSettings.targetModule})${
+            failed > 0 ? ` (${failed} failed)` : ''
+          }.`;
+
+      setBulkCrmProgress({
+        active: false,
+        total,
+        completed: succeeded + failed,
+        succeeded,
+        failed,
+        currentCompanyName: null,
+        summaryMessage: summary,
+      });
+
+      if (failed === 0 && !wasCancelled) {
+        toast.success(summary);
+      } else {
+        toast.warning(summary);
+      }
+    },
+    [crmSettings, sendCompanyToCrm]
+  );
+
+  const cancelBulkSendToCrm = useCallback(() => {
+    cancelBulkCrmRef.current = true;
+  }, []);
+
   return {
     savedMaps,
     activeMap,
@@ -607,5 +1712,30 @@ export function useMarketMapper() {
     renameSavedMap,
     exportActiveCsv,
     syncActiveMapToSupabase,
+    decisionMakerIntelByCompany,
+    saveCompanyDmIntel,
+    updateCompanyDmIntelMeta,
+    updateDecisionMakerField,
+    addDecisionMakerRecord,
+    updateCompanyRecord,
+    presets,
+    activePresetId,
+    deletedBuiltinCount: deletedBuiltinIds.length,
+    applyPreset,
+    applyAllPresetsAsOne,
+    applyVerticalCategory,
+    createPreset,
+    updatePreset,
+    deletePreset,
+    restoreBuiltInPresets,
+    crmSettings,
+    updateCrmSettings,
+    resetCrmSettings,
+    crmSentByCompany,
+    sendingCrmKeys,
+    bulkCrmProgress,
+    sendCompanyToCrm,
+    bulkSendToCrm,
+    cancelBulkSendToCrm,
   };
 }

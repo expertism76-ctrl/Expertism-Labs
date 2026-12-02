@@ -8,6 +8,8 @@ interface BooleanExpansionPanelProps {
   expandedTitles: string[];
   activeExpandedTitles: string[];
   skills: string[];
+  skillsBoolean?: string;
+  skillsInputMode?: 'tags' | 'boolean';
   regions: MarketRegion[];
   isExpanding: boolean;
   onToggleTitle: (title: string) => void;
@@ -20,6 +22,8 @@ export const BooleanExpansionPanel: React.FC<BooleanExpansionPanelProps> = ({
   expandedTitles,
   activeExpandedTitles,
   skills,
+  skillsBoolean,
+  skillsInputMode,
   regions,
   isExpanding,
   onToggleTitle,
@@ -38,10 +42,12 @@ export const BooleanExpansionPanel: React.FC<BooleanExpansionPanelProps> = ({
         country,
         titles: activeExpandedTitles,
         skills,
+        skillsBoolean,
+        skillsInputMode,
         regions,
         mode: booleanMode,
       }),
-    [country, activeExpandedTitles, skills, regions, booleanMode]
+    [country, activeExpandedTitles, skills, skillsBoolean, skillsInputMode, regions, booleanMode]
   );
 
   const handleCopy = async () => {
@@ -113,7 +119,11 @@ export const BooleanExpansionPanel: React.FC<BooleanExpansionPanelProps> = ({
       </div>
 
       {/* Interactive Toggleable Variant Filter Buttons */}
-      <div className="flex flex-wrap gap-1.5">
+      <div
+        className={`flex flex-wrap gap-1.5 ${
+          expandedTitles.length > 14 ? 'max-h-36 overflow-y-auto pr-1' : ''
+        }`}
+      >
         {expandedTitles.map((title) => {
           const active = activeExpandedTitles.includes(title);
           return (

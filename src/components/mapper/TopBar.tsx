@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download } from 'lucide-react';
+import { Download, Settings } from 'lucide-react';
 import { MarketCountry } from '../../types/marketMap';
 
 export type MapperTab = 'mapper' | 'saved' | 'sources';
@@ -11,6 +11,8 @@ interface TopBarProps {
   onSwitchCountry: (country: MarketCountry) => void;
   savedCount: number;
   hasActiveCompanies: boolean;
+  isCrmConfigured: boolean;
+  onOpenApiSettings: () => void;
   onExportCsv: () => void;
 }
 
@@ -21,6 +23,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSwitchCountry,
   savedCount,
   hasActiveCompanies,
+  isCrmConfigured,
+  onOpenApiSettings,
   onExportCsv,
 }) => {
   return (
@@ -72,8 +76,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </nav>
 
-        {/* Zone 3: Market Switcher + Primary Export Action */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Zone 3: Market Switcher + API Settings + Primary Export Action */}
+        <div className="flex items-center gap-2.5 shrink-0">
           <div
             role="group"
             aria-label="Target Market Country"
@@ -105,6 +109,33 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <button
             type="button"
+            onClick={onOpenApiSettings}
+            title={
+              isCrmConfigured
+                ? 'API & Zoho CRM Settings (Webhook Configured)'
+                : 'API & Zoho CRM Settings (Configure Webhook)'
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isCrmConfigured
+                ? 'bg-teal-50 border-teal-700 text-teal-900 hover:bg-teal-100'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">API Settings</span>
+            <span
+              className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
+                isCrmConfigured
+                  ? 'bg-teal-700 text-white'
+                  : 'bg-slate-100 text-slate-500'
+              }`}
+            >
+              {isCrmConfigured ? 'CRM ✓' : 'CRM'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={onExportCsv}
             disabled={!hasActiveCompanies}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
@@ -118,3 +149,4 @@ export const TopBar: React.FC<TopBarProps> = ({
     </header>
   );
 };
+
