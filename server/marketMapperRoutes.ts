@@ -26,6 +26,7 @@ export interface SweepCompanyPayload {
   dateOfCreation?: string | null;
   sicCodes?: string[];
   registeredOfficeAddress?: string | null;
+  companyPhone?: string | null;
   headhuntingAngle: string;
   decisionMakers: Array<{
     roleTitle: string;
@@ -1823,8 +1824,24 @@ export function registerMarketMapperRoutes(app: Express) {
         }
       };
 
+      const AGGREGATOR_HOSTS =
+        /(?:linkedin\.com|indeed\.|reed\.co\.uk|totaljobs\.|cwjobs\.|adzuna\.|glassdoor\.|company-information\.service\.gov\.uk|companieshouse\.gov\.uk|cipc\.co\.za|bizportal\.gov\.za|greenhouse\.io|lever\.co|workable\.com|ashbyhq\.com|smartrecruiters\.com|myworkdayjobs\.com|bamboohr\.com|teamtailor\.com|github\.com|wikipedia\.org|bloomberg\.com|crunchbase\.com)/i;
+
+      const fallbackDomainFromSource = (() => {
+        const urls = Array.isArray(company.sampleJobUrls) ? company.sampleJobUrls : [];
+        for (const rawUrl of urls) {
+          try {
+            const host = new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase();
+            if (host && !AGGREGATOR_HOSTS.test(host)) return host;
+          } catch {
+            // ignore invalid url
+          }
+        }
+        return '';
+      })();
+
       const inferServerEmail = (fullName: string): string => {
-        const cleanDomain = (company.domain || '')
+        const cleanDomain = (company.domain || fallbackDomainFromSource || '')
           .replace(/^https?:\/\//i, '')
           .replace(/^www\./i, '')
           .split('/')[0]
@@ -1852,8 +1869,19 @@ export function registerMarketMapperRoutes(app: Express) {
           'leader',
           'target',
           'seat',
+          'of',
+          'and',
+          'the',
+          'for',
         ]);
-        if (parts.every((p) => generic.has(p))) return '';
+        if (
+          parts[0] === 'target' ||
+          parts[0] === 'unidentified' ||
+          parts[0] === 'unknown' ||
+          parts.every((p) => generic.has(p))
+        ) {
+          return '';
+        }
         const first = parts[0];
         const last = parts.length > 1 ? parts[parts.length - 1] : '';
         const f = first.charAt(0);
@@ -1887,41 +1915,40 @@ export function registerMarketMapperRoutes(app: Express) {
         return local ? `${local}@${patternDomain}` : '';
       };
 
-      // Step 1: Gemini Google Search Grounding (tools: [{ googleSearch: {} }])
+      // Step 1: Run Gemini Google Search Grounding + Optional Serper X-Ray + Optional UK Companies House Officers in parallel
       let provider: 'gemini_search_grounding' | 'gemini_synthesis' = 'gemini_synthesis';
       let providerLabel = 'Gemini Role Synthesis (No exact public profiles indexed)';
       let groundingNotes = '';
-      const groundingSources: Array<{ uri: string; title: string }> = [];
+      const groundingSources: Array<{ uri: string; title: string; channel?: 'gemini_grounding' | 'serper_xray' | 'company_registry' }> = [];
       const groundingSupportSnippets: Array<{ text: string; sourceIndices: number[] }> = [];
 
+      const headerSerper = (req.header('x-serper-api-key') || '').trim();
+      const serperKey = (process.env.SERPER_API_KEY?.trim() || headerSerper || '').trim();
+      const chKey = process.env.COMPANIES_HOUSE_API_KEY?.trim() || '';
+
+      const mappedRolesLabel =
+        targetTitles.slice(0, 6).join(', ') || 'Software & Technology Engineering Roles';
+
       const searchPrompt = isTalentOrOnboardingMap
-        ? `Search public web sources, LinkedIn profile snippets, company leadership pages, and press releases for real senior Talent Acquisition, People Operations, Recruitment Operations, IT Onboarding, and Engineering interviewing decision makers at "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
-Focus on decision makers responsible for hiring or managing ${targetTitles.slice(0, 4).join(', ') || 'Technical Recruiting, Talent Delivery & Onboarding'} (${stackTerms.join(', ') || 'ATS/CRM, RecOps, Okta/ServiceNow'}):
-- VP People / Chief People Officer / Director of Talent
-- Head of Talent Acquisition / Talent Delivery Manager
-- Head of People Operations / Head of Recruitment Operations (RecOps) / Onboarding Lead / Head of IT
-- CTO / VP of Engineering / Engineering Lead (Interviewing & Calibration Owner)
-
-For each real leader you find in public search results, provide:
-1) Full Name
-2) Exact Current Title at ${company.companyName}
-3) Location / City and background/tenure/tooling snippet notes
-4) Supporting source reference.
-Only include individuals actually supported by search results.`
-        : `Search public web sources, LinkedIn profile snippets, company leadership pages, and press releases for real senior engineering, technology, and talent acquisition decision makers at "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
-Focus on roles relevant to recruiting ${targetTitles.slice(0, 4).join(', ') || 'Software Engineers'} (${stackTerms.join(', ') || 'cloud/backend'}):
-- CTO / Chief Technology Officer / CIO
-- VP of Engineering / Director of Engineering
-- Head of Engineering / Head of Platform / Head of Backend
-- Engineering Manager / Tech Lead
-- Head of Talent Acquisition / Technical Recruiting Lead
-
-For each real leader you find in public search results, provide:
-1) Full Name
-2) Exact Current Title at ${company.companyName}
-3) Location / City and background/tenure/tech stack snippet notes
-4) Supporting source reference.
-Only include individuals actually supported by search results.`;
+        ? `Search public web sources, LinkedIn profile snippets, company leadership/contact pages, and official directories for "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
+Gather BOTH:
+A) Real named decision makers & hiring managers responsible for ${mappedRolesLabel} (${stackTerms.join(', ') || 'cloud/product'}):
+   - VP People / Chief People Officer / Director of Talent / Head of Talent Acquisition
+   - CTO / VP of Engineering / Hiring Managers / Engineering Leads
+   For each real person found, report Full Name, Exact Current Title, Location, background snippet, any publicly listed email address, and any publicly listed phone/direct contact number.
+B) Official corporate contact phone / office switchboard number (e.g. +44 or +27 office number on ${company.domain} / official contact page) and public corporate contact email / domain pattern.
+Only include individuals, emails, and phone numbers actually supported by search results.`
+        : `Search public web sources, LinkedIn profile snippets, company leadership/contact pages, and official directories for "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
+Gather BOTH:
+A) Real named decision makers & hiring managers for the target market map positions (${mappedRolesLabel}) using (${stackTerms.join(', ') || 'cloud/backend'}):
+   - CTO / Chief Technology Officer / CIO
+   - VP of Engineering / Director of Engineering
+   - Head of Engineering / Head of Platform / Hiring Managers for ${targetTitles.slice(0, 3).join(', ') || 'Engineering'}
+   - Engineering Manager / Tech Lead
+   - Head of Talent Acquisition / Technical Recruiting Lead
+   For each real person found, report Full Name, Exact Current Title, Location, background snippet, any publicly listed email address, and any publicly listed phone/direct number.
+B) Official corporate contact phone / office switchboard number (e.g. +44 or +27 office telephone published on ${company.domain} or official company contact page) and verified email domain pattern.
+Only include individuals, emails, and phone numbers actually supported by search results.`;
 
       const runSearchGrounding = async (modelName: string) =>
         withTimeout(
@@ -1936,52 +1963,190 @@ Only include individuals actually supported by search results.`;
           `xray-${modelName}`
         );
 
-      try {
-        let groundRes;
+      const groundingPromise = (async () => {
         try {
-          groundRes = await runSearchGrounding('gemini-4-hydrogen');
-        } catch (err1) {
-          if (!isRetryableGeminiError(err1)) throw err1;
-          await new Promise((r) => setTimeout(r, 400));
-          groundRes = await runSearchGrounding('gemini-3.1-flash-lite');
-        }
-
-        groundingNotes = groundRes.text || '';
-        const meta = groundRes.candidates?.[0]?.groundingMetadata;
-        const chunks = meta?.groundingChunks || [];
-        const seenUris = new Set<string>();
-
-        for (const ch of chunks) {
-          const webUri = sanitizeHttpUrl(ch?.web?.uri);
-          if (webUri && !seenUris.has(webUri)) {
-            seenUris.add(webUri);
-            groundingSources.push({
-              uri: webUri,
-              title: (ch?.web?.title || webUri).trim(),
-            });
+          let groundRes;
+          try {
+            groundRes = await runSearchGrounding('gemini-4-hydrogen');
+          } catch (err1) {
+            if (!isRetryableGeminiError(err1)) throw err1;
+            await new Promise((r) => setTimeout(r, 400));
+            groundRes = await runSearchGrounding('gemini-3.1-flash-lite');
           }
-        }
 
-        const supports = meta?.groundingSupports || [];
-        for (const sup of supports) {
-          const segText = sup?.segment?.text?.trim();
-          const indices = Array.isArray(sup?.groundingChunkIndices)
-            ? sup.groundingChunkIndices.filter((n): n is number => typeof n === 'number')
-            : [];
-          if (segText && indices.length > 0) {
-            groundingSupportSnippets.push({
-              text: segText,
-              sourceIndices: indices,
-            });
+          groundingNotes = groundRes.text || '';
+          const meta = groundRes.candidates?.[0]?.groundingMetadata;
+          const chunks = meta?.groundingChunks || [];
+          const seenUris = new Set<string>();
+
+          for (const ch of chunks) {
+            const webUri = sanitizeHttpUrl(ch?.web?.uri);
+            if (webUri && !seenUris.has(webUri)) {
+              seenUris.add(webUri);
+              groundingSources.push({
+                uri: webUri,
+                title: (ch?.web?.title || webUri).trim(),
+                channel: 'gemini_grounding',
+              });
+            }
           }
-        }
 
-        if (groundingSources.length > 0) {
-          provider = 'gemini_search_grounding';
-          providerLabel = `Gemini Google Search Grounding (${groundingSources.length} verified web sources)`;
+          const supports = meta?.groundingSupports || [];
+          for (const sup of supports) {
+            const segText = sup?.segment?.text?.trim();
+            const indices = Array.isArray(sup?.groundingChunkIndices)
+              ? sup.groundingChunkIndices.filter((n): n is number => typeof n === 'number')
+              : [];
+            if (segText && indices.length > 0) {
+              groundingSupportSnippets.push({
+                text: segText,
+                sourceIndices: indices,
+              });
+            }
+          }
+
+          if (groundingSources.length > 0) {
+            provider = 'gemini_search_grounding';
+            providerLabel = `Gemini Google Search Grounding (${groundingSources.length} verified web sources)`;
+          }
+        } catch (groundErr) {
+          console.warn('[market-map/decision-maker-xray] Google Search grounding error:', groundErr);
         }
-      } catch (groundErr) {
-        console.warn('[market-map/decision-maker-xray] Google Search grounding error:', groundErr);
+      })();
+
+      const serperOrganic: Array<{ title: string; link: string; snippet: string }> = [];
+      const serperPromise = (async () => {
+        if (!serperKey) return;
+        const runSerper = async (q: string, num: number) => {
+          const resp = await fetch('https://google.serper.dev/search', {
+            method: 'POST',
+            headers: {
+              'X-API-KEY': serperKey,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              q,
+              gl: isZa ? 'za' : 'uk',
+              hl: 'en',
+              num,
+            }),
+            signal: AbortSignal.timeout(7500),
+          });
+          if (!resp.ok) return [];
+          const json = (await resp.json()) as {
+            organic?: Array<{ title?: string; link?: string; snippet?: string }>;
+          };
+          return json.organic || [];
+        };
+
+        try {
+          const contactQuery = `"${cleanCompany}" (${company.domain ? `site:${company.domain} OR ` : ''}"contact" OR "phone" OR "tel" OR "+44" OR "+27")`;
+          const [leadHits, contactHits] = await Promise.allSettled([
+            runSerper(primaryXrayQuery, 8),
+            runSerper(contactQuery, 4),
+          ]);
+          const seenLinks = new Set<string>();
+          for (const settled of [leadHits, contactHits]) {
+            if (settled.status !== 'fulfilled') continue;
+            for (const item of settled.value) {
+              const link = sanitizeHttpUrl(item.link);
+              if (!link || seenLinks.has(link)) continue;
+              seenLinks.add(link);
+              serperOrganic.push({
+                title: (item.title || link).trim(),
+                link,
+                snippet: (item.snippet || '').trim(),
+              });
+            }
+          }
+        } catch {
+          // Non-blocking Serper enhancement
+        }
+      })();
+
+      const chOfficers: Array<{ name: string; role: string; appointedOn: string | null }> = [];
+      let chCompanyNumber = company.companyNumber || null;
+      const chPromise = (async () => {
+        if (!chKey || isZa) return;
+        const authHeader = Buffer.from(`${chKey}:`).toString('base64');
+        try {
+          if (!chCompanyNumber) {
+            const sRes = await fetch(
+              `https://api.company-information.service.gov.uk/search/companies?q=${encodeURIComponent(
+                cleanCompany
+              )}&items_per_page=5`,
+              {
+                headers: { Authorization: `Basic ${authHeader}` },
+                signal: AbortSignal.timeout(5500),
+              }
+            );
+            if (sRes.ok) {
+              const sJson = (await sRes.json()) as {
+                items?: Array<{ company_number?: string; company_status?: string; title?: string }>;
+              };
+              const active = (sJson.items || []).find((i) => i.company_status === 'active') || sJson.items?.[0];
+              if (active?.company_number) chCompanyNumber = active.company_number;
+            }
+          }
+          if (!chCompanyNumber) return;
+          const offRes = await fetch(
+            `https://api.company-information.service.gov.uk/company/${encodeURIComponent(
+              chCompanyNumber
+            )}/officers?items_per_page=8`,
+            {
+              headers: { Authorization: `Basic ${authHeader}` },
+              signal: AbortSignal.timeout(5500),
+            }
+          );
+          if (offRes.ok) {
+            const offJson = (await offRes.json()) as {
+              items?: Array<{ name?: string; officer_role?: string; appointed_on?: string; resigned_on?: string }>;
+            };
+            for (const o of offJson.items || []) {
+              if (!o.resigned_on && o.name) {
+                chOfficers.push({
+                  name: o.name.trim(),
+                  role: (o.officer_role || 'director').replace(/-/g, ' '),
+                  appointedOn: o.appointed_on || null,
+                });
+              }
+            }
+          }
+        } catch {
+          // Non-blocking Companies House lookup
+        }
+      })();
+
+      await Promise.all([groundingPromise, serperPromise, chPromise]);
+
+      // Merge Serper & Companies House sources into groundingSources cleanly
+      const existingSourceUris = new Set(groundingSources.map((s) => s.uri));
+      for (const s of serperOrganic) {
+        if (!existingSourceUris.has(s.link)) {
+          existingSourceUris.add(s.link);
+          groundingSources.push({ uri: s.link, title: s.title, channel: 'serper_xray' });
+        }
+      }
+      if (chCompanyNumber && !isZa) {
+        const chUrl = `https://find-and-update.company-information.service.gov.uk/company/${encodeURIComponent(
+          chCompanyNumber
+        )}/officers`;
+        if (!existingSourceUris.has(chUrl)) {
+          existingSourceUris.add(chUrl);
+          groundingSources.push({
+            uri: chUrl,
+            title: `UK Companies House Officers (#${chCompanyNumber})`,
+            channel: 'company_registry',
+          });
+        }
+      }
+
+      const hasGeminiGrounding = groundingSources.some((s) => s.channel === 'gemini_grounding');
+      if (serperOrganic.length > 0 && !hasGeminiGrounding) {
+        provider = 'gemini_search_grounding';
+        providerLabel = `Serper X-Ray + Web Grounding (${groundingSources.length} verified sources)`;
+      } else if (serperOrganic.length > 0) {
+        providerLabel = `Gemini Grounding + Serper X-Ray (${groundingSources.length} verified sources)`;
       }
 
       type ExtractedItem = {
@@ -1989,8 +2154,11 @@ Only include individuals actually supported by search results.`;
         currentTitle?: string;
         roleType?: string;
         department?: string;
+        targetRoles?: string;
         location?: string;
         tenureAndBackgroundSignals?: string;
+        publicEmail?: string | null;
+        contactNumber?: string | null;
         contactAngle?: string;
         confidenceScore?: number;
         groundingSourceIndex?: number | null;
@@ -1998,6 +2166,11 @@ Only include individuals actually supported by search results.`;
         sourceTitle?: string | null;
         rawSnippet?: string | null;
         fromPublicSnippet?: boolean;
+      };
+
+      type StructuredXrayResponse = {
+        companyContactNumber?: string | null;
+        decisionMakers?: ExtractedItem[];
       };
 
       const sanitizeRoleType = (
@@ -2032,101 +2205,211 @@ Only include individuals actually supported by search results.`;
         return 'Hiring Manager';
       };
 
-      // Step 2: Structure grounded findings (or target leadership seats when limited hits) into form JSON
+      // Step 2: Structure grounded findings, Serper results, and Companies House officers into form JSON
       const indexedGroundingSources = groundingSources.map((src, index) => ({
         index,
         title: src.title,
         uri: src.uri,
+        channel: src.channel || 'gemini_grounding',
       }));
 
-      const structuredText = await callGeminiWithFallback({
-        ai,
-        contents: JSON.stringify({
-          companyName: company.companyName,
-          domain: company.domain,
-          emailPattern: company.emailPattern,
-          region: company.region,
-          country,
-          companyTier: company.companyTier,
-          coreTechStack: company.coreTechStack,
-          exactJobTitlesFound: company.exactJobTitlesFound,
-          headhuntingAngle: company.headhuntingAngle,
-          targetSearchTitles: targetTitles,
-          skills,
-          activeRoleCriteria,
-          existingRoleTargets: company.decisionMakers,
-          googleSearchGroundingText: groundingNotes.slice(0, 6000),
-          googleSearchGroundingSources: indexedGroundingSources.slice(0, 15),
-          groundingSupportSnippets: groundingSupportSnippets.slice(0, 15),
-        }),
-        systemInstruction: `You are a specialist ${isZa ? 'South African' : 'UK'} recruitment intelligence analyst structuring Google Search Grounding findings for ${company.companyName}.
-Return a JSON array of 4 to 6 structured senior decision-maker records covering Economic Buyers, Hiring Managers, Technical Leads, and Talent Gatekeepers${isTalentOrOnboardingMap ? ' (prioritising VP People, Head of Talent Acquisition, Head of People Ops / RecOps, IT Onboarding Lead, and Engineering Lead calibration owners)' : ''}.
+      let structuredText: string | undefined;
+      try {
+        structuredText = await callGeminiWithFallback({
+          ai,
+          contents: JSON.stringify({
+            companyName: company.companyName,
+            domain: company.domain,
+            emailPattern: company.emailPattern,
+            region: company.region,
+            country,
+            companyTier: company.companyTier,
+            coreTechStack: company.coreTechStack,
+            exactJobTitlesFound: company.exactJobTitlesFound,
+            headhuntingAngle: company.headhuntingAngle,
+            targetSearchTitles: targetTitles,
+            skills,
+            activeRoleCriteria,
+            existingRoleTargets: company.decisionMakers,
+            serperXraySnippets: serperOrganic.slice(0, 12),
+            companiesHouseActiveOfficers: chOfficers.slice(0, 6),
+            googleSearchGroundingText: groundingNotes.slice(0, 6000),
+            googleSearchGroundingSources: indexedGroundingSources.slice(0, 20),
+            groundingSupportSnippets: groundingSupportSnippets.slice(0, 15),
+          }),
+          systemInstruction: `You are a specialist ${isZa ? 'South African' : 'UK'} recruitment intelligence analyst structuring verified leadership, hiring manager, and contact intelligence for ${company.companyName}.
+Return strict JSON { companyContactNumber, decisionMakers } with 4 to 6 decision-maker & hiring-manager records covering Economic Buyers, Hiring Managers for the positions in targetSearchTitles (${mappedRolesLabel}), Technical Leads, and Talent Gatekeepers.
 
-STRICT PROVENANCE & CITATION RULES:
-1. For any real individual clearly identified in googleSearchGroundingText or groundingSupportSnippets for ${company.companyName}, extract their fullName, currentTitle, location, tenure/background/stack signals, a concise rawSnippet quote from the grounded findings, set groundingSourceIndex to the matching index in googleSearchGroundingSources (and sourceUrl to its uri), and set fromPublicSnippet = true (confidenceScore 78-96).
-2. NEVER invent fake people or fabricate URLs. If Google Search Grounding returned few or no exact named profiles for ${company.companyName}, fill out the target decision-maker seats to pursue using existingRoleTargets and company context, setting fullName to a clear seat label (e.g. "${isTalentOrOnboardingMap ? 'Target Head of Talent Acquisition / VP People' : 'Target CTO / VP of Engineering'}"), groundingSourceIndex = null, sourceUrl = null, rawSnippet = null, fromPublicSnippet = false, and confidenceScore 40-60.
-3. roleType MUST be one of: "Economic Buyer", "Hiring Manager", "Technical Lead", "Talent Gatekeeper".
-4. contactAngle must be a crisp, actionable 1-2 sentence 360 BD pitch or screening/calibration prompt referencing ${company.companyName}'s context (${stackTerms.join(', ') || 'target niche'}) and${activeRoleCriteria.length > 0 ? ' the non-negotiable criteria in activeRoleCriteria (such as brief calibration vs keyword stuffing, ATS/CRM SLA analytics, IR35/day-rate mapping, Okta/ServiceNow provisioning, GDPR/RTW compliance, RecOps APIs/n8n, or structured technical scorecards)' : ' open roles'}.`,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
+STRICT PROVENANCE & CONTACT RULES:
+1. companyContactNumber: Extract the official published company office/switchboard phone number (e.g. "+44 20 ...") ONLY if explicitly present in googleSearchGroundingText or serperXraySnippets; otherwise null. NEVER invent a phone number.
+2. For EVERY real individual clearly identified in googleSearchGroundingText, serperXraySnippets, groundingSupportSnippets, or companiesHouseActiveOfficers for ${company.companyName}, extract their fullName, currentTitle, targetRoles (which role(s) from targetSearchTitles they hire/own), location, tenureAndBackgroundSignals, publicEmail (ONLY if explicitly published in snippets; otherwise null), contactNumber (direct or published contact number ONLY if explicitly present in snippets; otherwise null), rawSnippet quote, groundingSourceIndex into googleSearchGroundingSources (and sourceUrl), fromPublicSnippet = true, confidenceScore 78-96.
+3. NEVER invent fake people, fake emails, or fake phone numbers. For any leadership/hiring manager seats not matched to a named person in search results, fill out target seats tailored to targetSearchTitles (e.g. "Target VP Engineering / Hiring Manager for Backend Software Engineer"), groundingSourceIndex = null, sourceUrl = null, publicEmail = null, contactNumber = null, rawSnippet = null, fromPublicSnippet = false, confidenceScore 42-60.
+4. roleType MUST be one of: "Economic Buyer", "Hiring Manager", "Technical Lead", "Talent Gatekeeper".
+5. contactAngle must be a crisp 1-2 sentence 360 BD pitch referencing ${company.companyName}'s context (${stackTerms.join(', ') || 'target niche'}).`,
+          responseSchema: {
             type: Type.OBJECT,
             properties: {
-              fullName: { type: Type.STRING },
-              currentTitle: { type: Type.STRING },
-              roleType: { type: Type.STRING },
-              department: { type: Type.STRING },
-              location: { type: Type.STRING },
-              tenureAndBackgroundSignals: { type: Type.STRING },
-              contactAngle: { type: Type.STRING },
-              confidenceScore: { type: Type.INTEGER },
-              groundingSourceIndex: { type: Type.INTEGER, nullable: true },
-              sourceUrl: { type: Type.STRING, nullable: true },
-              sourceTitle: { type: Type.STRING, nullable: true },
-              rawSnippet: { type: Type.STRING, nullable: true },
-              fromPublicSnippet: { type: Type.BOOLEAN },
+              companyContactNumber: { type: Type.STRING, nullable: true },
+              decisionMakers: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    fullName: { type: Type.STRING },
+                    currentTitle: { type: Type.STRING },
+                    roleType: { type: Type.STRING },
+                    department: { type: Type.STRING },
+                    targetRoles: { type: Type.STRING },
+                    location: { type: Type.STRING },
+                    tenureAndBackgroundSignals: { type: Type.STRING },
+                    publicEmail: { type: Type.STRING, nullable: true },
+                    contactNumber: { type: Type.STRING, nullable: true },
+                    contactAngle: { type: Type.STRING },
+                    confidenceScore: { type: Type.INTEGER },
+                    groundingSourceIndex: { type: Type.INTEGER, nullable: true },
+                    sourceUrl: { type: Type.STRING, nullable: true },
+                    sourceTitle: { type: Type.STRING, nullable: true },
+                    rawSnippet: { type: Type.STRING, nullable: true },
+                    fromPublicSnippet: { type: Type.BOOLEAN },
+                  },
+                  required: [
+                    'fullName',
+                    'currentTitle',
+                    'roleType',
+                    'department',
+                    'targetRoles',
+                    'location',
+                    'tenureAndBackgroundSignals',
+                    'contactAngle',
+                    'confidenceScore',
+                    'fromPublicSnippet',
+                  ],
+                },
+              },
             },
-            required: [
-              'fullName',
-              'currentTitle',
-              'roleType',
-              'department',
-              'location',
-              'tenureAndBackgroundSignals',
-              'contactAngle',
-              'confidenceScore',
-              'fromPublicSnippet',
-            ],
+            required: ['decisionMakers'],
           },
-        },
-        maxOutputTokens: 4096,
-      });
+          maxOutputTokens: 4096,
+        });
+      } catch (structErr) {
+        console.warn('[market-map/decision-maker-xray] Structured extraction fallback used:', structErr);
+      }
 
-      const extractedItems = safeParseJson<ExtractedItem[]>(structuredText, []);
+      const parsedXray = safeParseJson<StructuredXrayResponse | ExtractedItem[]>(structuredText, {
+        decisionMakers: [],
+      });
+      const extractedItems: ExtractedItem[] = Array.isArray(parsedXray)
+        ? parsedXray
+        : Array.isArray(parsedXray.decisionMakers)
+        ? parsedXray.decisionMakers
+        : [];
+      const snippetTextForPhone = [
+        groundingNotes,
+        ...serperOrganic.map((s) => `${s.title} ${s.snippet}`),
+      ].join(' ');
+      const regexPhoneMatch = snippetTextForPhone.match(
+        /(?:\+44\s?(?:\(0\)\s?)?|0(?:20|1\d{2,3}|3\d{2}|800|808|845|7\d{3})|\+27\s?(?:\(0\)\s?)?)(?:[\s-]?\d){6,10}/
+      );
+      const companyContactNumber =
+        (!Array.isArray(parsedXray) && typeof parsedXray.companyContactNumber === 'string'
+          ? parsedXray.companyContactNumber.trim()
+          : '') ||
+        (regexPhoneMatch ? regexPhoneMatch[0].trim() : '') ||
+        company.companyPhone ||
+        null;
+
       const allowedSourceUris = new Set<string>(groundingSources.map((g) => g.uri));
 
-      // Fallback baseline if structured parse returned empty
+      const formatOfficerName = (rawName: string): string => {
+        const trimmed = rawName.trim();
+        if (!trimmed.includes(',')) return trimmed;
+        const [lastPart, firstPart] = trimmed.split(',').map((s) => s.trim());
+        if (!firstPart) return trimmed;
+        const toTitleCase = (s: string) =>
+          s
+            .toLowerCase()
+            .replace(/\b\w/g, (c) => c.toUpperCase());
+        return `${toTitleCase(firstPart)} ${toTitleCase(lastPart)}`.trim();
+      };
+
+      const serperFallbackItems: ExtractedItem[] = serperOrganic
+        .filter((o) => /linkedin\.com\/in\//i.test(o.link))
+        .slice(0, 5)
+        .map((o) => {
+          const cleanTitleStr = o.title.replace(/\s*\|\s*LinkedIn.*$/i, '').trim();
+          const parts = cleanTitleStr.split(/\s+[-–—]\s+/);
+          const fullName = (parts[0] || cleanTitleStr).trim();
+          const currentTitle = parts.slice(1).join(' — ').trim() || 'Engineering / Hiring Leader';
+          const srcIdx = groundingSources.findIndex((s) => s.uri === o.link);
+          return {
+            fullName,
+            currentTitle,
+            roleType: sanitizeRoleType(currentTitle),
+            department: /talent|recruit|people/i.test(currentTitle)
+              ? 'Talent Acquisition'
+              : 'Engineering',
+            targetRoles: mappedRolesLabel,
+            location: company.region,
+            tenureAndBackgroundSignals:
+              o.snippet || `Indexed LinkedIn profile for ${company.companyName}.`,
+            contactAngle: company.headhuntingAngle,
+            confidenceScore: 86,
+            groundingSourceIndex: srcIdx >= 0 ? srcIdx : null,
+            sourceUrl: o.link,
+            sourceTitle: o.title,
+            rawSnippet: o.snippet || o.title,
+            fromPublicSnippet: true,
+          };
+        });
+
+      const chFallbackItems: ExtractedItem[] = chOfficers.slice(0, 3).map((off) => {
+        const cleanOfficerName = formatOfficerName(off.name);
+        return {
+          fullName: cleanOfficerName,
+          currentTitle: `Statutory ${off.role}`,
+          roleType: 'Economic Buyer',
+          department: 'Executive Board',
+          targetRoles: mappedRolesLabel,
+          location: company.region,
+          tenureAndBackgroundSignals: off.appointedOn
+            ? `Active UK Companies House officer appointed ${off.appointedOn}.`
+            : 'Active UK Companies House statutory officer.',
+          contactAngle: company.headhuntingAngle,
+          confidenceScore: 90,
+          groundingSourceIndex: groundingSources.findIndex((s) => s.channel === 'company_registry'),
+          rawSnippet: `${cleanOfficerName} — ${off.role}`,
+          fromPublicSnippet: true,
+        };
+      });
+
+      const defaultSeatItems: ExtractedItem[] = (
+        company.decisionMakers.length > 0 ? company.decisionMakers : defaultDecisionMakers()
+      ).map((dm) => ({
+        fullName: dm.personName?.trim() || `Target ${dm.roleTitle}`,
+        currentTitle: dm.roleTitle,
+        roleType: sanitizeRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
+        department: dm.department,
+        targetRoles: mappedRolesLabel,
+        location: company.region,
+        tenureAndBackgroundSignals: `Target senior leadership seat overseeing ${
+          company.coreTechStack.slice(0, 3).join(', ') || 'engineering delivery'
+        } in ${company.region}.`,
+        contactAngle: company.headhuntingAngle,
+        confidenceScore: 48,
+        groundingSourceIndex: null,
+        sourceUrl: null,
+        sourceTitle: null,
+        rawSnippet: null,
+        fromPublicSnippet: false,
+      }));
+
+      // Fallback baseline if structured parse returned empty (combine any real officers/serper + hiring seats)
       const sourceItems: ExtractedItem[] =
         extractedItems.length > 0
           ? extractedItems
-          : (company.decisionMakers.length > 0
-              ? company.decisionMakers
-              : defaultDecisionMakers()
-            ).map((dm) => ({
-              fullName: dm.personName?.trim() || `Target ${dm.roleTitle}`,
-              currentTitle: dm.roleTitle,
-              roleType: sanitizeRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
-              department: dm.department,
-              location: company.region,
-              tenureAndBackgroundSignals: `Target senior leadership seat overseeing ${company.coreTechStack.slice(0, 3).join(', ') || 'engineering delivery'} in ${company.region}.`,
-              contactAngle: company.headhuntingAngle,
-              confidenceScore: 48,
-              groundingSourceIndex: null,
-              sourceUrl: null,
-              sourceTitle: null,
-              rawSnippet: null,
-              fromPublicSnippet: false,
-            }));
+          : serperFallbackItems.length > 0 || chFallbackItems.length > 0
+          ? [...serperFallbackItems, ...chFallbackItems, ...defaultSeatItems].slice(0, 7)
+          : defaultSeatItems;
 
       const normalizedRecords = sourceItems.slice(0, 8).map((item, idx) => {
         const fullName = (
@@ -2154,6 +2437,19 @@ STRICT PROVENANCE & CITATION RULES:
           item.fromPublicSnippet && (verifiedSourceUrl || item.rawSnippet)
         );
 
+        const cleanPublicEmail =
+          typeof item.publicEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.publicEmail.trim())
+            ? item.publicEmail.trim()
+            : '';
+        const computedEmail = cleanPublicEmail || inferServerEmail(fullName);
+
+        const directPhone =
+          typeof item.contactNumber === 'string' && /[0-9]{6,}/.test(item.contactNumber)
+            ? item.contactNumber.trim()
+            : '';
+        const resolvedPhone = directPhone || companyContactNumber || '';
+        const phoneProvenance: 'snippet' | 'inferred' = directPhone || companyContactNumber ? 'snippet' : 'inferred';
+
         const individualQuery = `site:linkedin.com/in "${cleanCompany}" "${
           fromSnippet ? fullName : currentTitle
         }"${locClause}`;
@@ -2164,12 +2460,14 @@ STRICT PROVENANCE & CITATION RULES:
           currentTitle,
           roleType: sanitizeRoleType(item.roleType || currentTitle),
           department: (item.department || 'Engineering').trim(),
+          targetRoles: (item.targetRoles || mappedRolesLabel).trim(),
           location: (item.location || company.region || (isZa ? 'South Africa' : 'UK')).trim(),
           tenureAndBackgroundSignals: (
             item.tenureAndBackgroundSignals ||
             `Target leadership profile overseeing ${company.coreTechStack.slice(0, 3).join(', ') || 'software delivery'} in ${company.region}.`
           ).trim(),
-          inferredEmail: inferServerEmail(fullName),
+          inferredEmail: computedEmail,
+          contactNumber: resolvedPhone,
           contactAngle: (
             item.contactAngle ||
             `Open with a concise 360 market note on ${company.companyName}'s ${company.coreTechStack.slice(0, 3).join(' / ')} footprint and present 2 passive ${targetTitles[0] || 'Senior Engineer'} profiles.`
@@ -2185,6 +2483,7 @@ STRICT PROVENANCE & CITATION RULES:
             indexedSource?.title ||
             item.sourceTitle ||
             (verifiedSourceUrl ? `${fullName} — Google Search Source` : null),
+          sourceChannel: indexedSource?.channel || null,
           rawSnippet: item.rawSnippet || null,
           xrayQueryUsed: individualQuery,
           xraySearchUrl: `https://www.google.com/search?q=${encodeURIComponent(individualQuery)}`,
@@ -2192,7 +2491,8 @@ STRICT PROVENANCE & CITATION RULES:
           provenance: {
             fullNameAndTitle: fromSnippet ? ('snippet' as const) : ('inferred' as const),
             locationAndSignals: fromSnippet ? ('snippet' as const) : ('inferred' as const),
-            inferredEmail: 'inferred' as const,
+            inferredEmail: cleanPublicEmail ? ('snippet' as const) : ('inferred' as const),
+            contactNumber: phoneProvenance,
             contactAngle: 'inferred' as const,
           },
         };
@@ -2204,6 +2504,7 @@ STRICT PROVENANCE & CITATION RULES:
         provider,
         providerLabel,
         executedAtUtc: new Date().toISOString(),
+        companyContactNumber,
         primaryXrayQuery,
         primaryXrayUrl,
         secondaryXrayQuery,
@@ -2950,13 +3251,13 @@ STRICT PROVENANCE & CITATION RULES:
           };
         }
 
-        const groundingPrompt = `Search public web sources, LinkedIn profile snippets, company leadership/about pages, engineering blogs, and recent news for "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
+        const groundingPrompt = `Search public web sources, LinkedIn profile snippets, company leadership/about/contact pages, engineering blogs, and recent news for "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
 Gather verifiable intelligence on:
 1) Recent hiring news, expansion, funding rounds, or product launches.
-2) Senior leadership & hiring decision-makers relevant to ${targetTitles.slice(0, 4).join(', ') || 'Engineering & Talent'} (${isTalentOrOnboardingMap ? 'VP People / Chief People Officer, Head of Talent Acquisition, Head of People Ops / RecOps, IT Onboarding Lead, CTO / VP Engineering' : 'CTO, VP Engineering, Head of Engineering, Engineering Manager, Head of Talent Acquisition'}) — include Full Name, Exact Current Title, City/Location, and snippet background.
+2) Senior leadership & hiring decision-makers relevant to ${targetTitles.slice(0, 6).join(', ') || 'Engineering & Talent'} (${isTalentOrOnboardingMap ? 'VP People / Chief People Officer, Head of Talent Acquisition, Head of People Ops / RecOps, CTO / VP Engineering' : 'CTO, VP Engineering, Head of Engineering, Engineering Manager, Head of Talent Acquisition'}) — include Full Name, Exact Current Title, City/Location, any public email or phone number, and snippet background.
 3) Core tech stack & operational tooling signals.
-4) Official website domain and standard corporate email format (e.g. first.last@${company.domain}).
-Only report individuals and facts supported by search results.`;
+4) Official website domain, published corporate contact phone / office switchboard number, and standard corporate email format (e.g. first.last@${company.domain}).
+Only report individuals, emails, and phone numbers supported by search results.`;
 
         const runGround = async (model: string) =>
           withTimeout(
@@ -3164,6 +3465,7 @@ Only report individuals and facts supported by search results.`;
           dateOfCreation?: string | null;
           sicCodes?: string[];
           registeredOfficeAddress?: string | null;
+          companyPhone?: string | null;
           hqRegion?: string;
           domain?: string;
           emailPattern?: string;
@@ -3182,8 +3484,11 @@ Only report individuals and facts supported by search results.`;
           currentTitle?: string;
           roleType?: string;
           department?: string;
+          targetRoles?: string;
           location?: string;
           tenureAndBackgroundSignals?: string;
+          publicEmail?: string | null;
+          contactNumber?: string | null;
           contactAngle?: string;
           confidenceScore?: number;
           sourceIndex?: number | null;
@@ -3237,11 +3542,11 @@ Only report individuals and facts supported by search results.`;
             }),
             systemInstruction: `You are an elite ${isZa ? 'South African' : 'UK'} 360 recruitment market intelligence analyst merging 4 live enrichment channels (Serper X-Ray, Company Registry, Adzuna Jobs, Gemini Google Search Grounding) for ${company.companyName}.
 Output strict JSON matching the schema:
-1. companyOverview: Merge verified registry fields (companyNumber, companyStatus, dateOfCreation, sicCodes, registeredOfficeAddress), HQ region, confirmed domain & corporate emailPattern (e.g. "{first}.{last}@domain.co.uk"), enriched coreTechStack (up to 10 concrete tools/technologies), estimatedEngTeamSize, recentHiringNews (1-2 concise verified sentences summarizing recent hiring/expansion news, or state latest active hiring posture if none), refined headhuntingAngle tailored to activeRoleCriteria, salaryMinGbp/salaryMaxGbp/compType, openRoleCount, and exactJobTitlesFound.
-2. decisionMakers: Return 4 to 7 structured decision-maker records covering Economic Buyers, Hiring Managers, Technical Leads, and Talent Gatekeepers.
+1. companyOverview: Merge verified registry fields (companyNumber, companyStatus, dateOfCreation, sicCodes, registeredOfficeAddress), published corporate office/switchboard phone number (companyPhone — ONLY if found in snippets, else null), HQ region, confirmed domain & corporate emailPattern (e.g. "{first}.{last}@domain.co.uk"), enriched coreTechStack (up to 10 concrete tools/technologies), estimatedEngTeamSize, recentHiringNews, refined headhuntingAngle, salaryMinGbp/salaryMaxGbp/compType, openRoleCount, and exactJobTitlesFound.
+2. decisionMakers: Return 4 to 7 structured decision-maker & hiring-manager records covering Economic Buyers, Hiring Managers for targetSearchTitles (${targetTitles.slice(0, 6).join(', ') || 'Engineering Roles'}), Technical Leads, and Talent Gatekeepers.
 STRICT PROVENANCE RULES:
-- Extract EVERY real named executive, engineering leader, talent leader, or statutory director supported by Channel A (Serper), Channel B (Registry officers), or Channel D (Gemini Grounding). Set fromPublicSnippet = true, confidenceScore 78-97, sourceIndex to the matching index in indexedSources, and rawSnippet to a crisp snippet quote.
-- NEVER fabricate fake names or URLs. Fill remaining uncovered leadership seats using role targets ("Target CTO / VP of Engineering", etc.) with fromPublicSnippet = false, sourceIndex = null, rawSnippet = null, confidenceScore 40-60.
+- Extract EVERY real named executive, engineering leader, talent leader, or statutory director supported by Channel A (Serper), Channel B (Registry officers), or Channel D (Gemini Grounding). Set targetRoles to the role(s) they hire from targetSearchTitles, publicEmail/contactNumber ONLY if explicitly found in snippets (else null), fromPublicSnippet = true, confidenceScore 78-97, sourceIndex into indexedSources, and rawSnippet quote.
+- NEVER fabricate fake names, fake emails, fake phone numbers, or fake URLs. Fill remaining uncovered leadership seats using role targets ("Target CTO / VP of Engineering", etc.) with fromPublicSnippet = false, sourceIndex = null, rawSnippet = null, publicEmail = null, contactNumber = null, confidenceScore 40-60.
 - roleType MUST be one of: "Economic Buyer", "Hiring Manager", "Technical Lead", "Talent Gatekeeper".
 - contactAngle must be a crisp 1-2 sentence 360 BD/MPC or calibration hook tailored to ${company.companyName}.`,
             responseSchema: {
@@ -3255,6 +3560,7 @@ STRICT PROVENANCE RULES:
                     dateOfCreation: { type: Type.STRING, nullable: true },
                     sicCodes: { type: Type.ARRAY, items: { type: Type.STRING } },
                     registeredOfficeAddress: { type: Type.STRING, nullable: true },
+                    companyPhone: { type: Type.STRING, nullable: true },
                     hqRegion: { type: Type.STRING },
                     domain: { type: Type.STRING },
                     emailPattern: { type: Type.STRING },
@@ -3278,8 +3584,11 @@ STRICT PROVENANCE RULES:
                       currentTitle: { type: Type.STRING },
                       roleType: { type: Type.STRING },
                       department: { type: Type.STRING },
+                      targetRoles: { type: Type.STRING },
                       location: { type: Type.STRING },
                       tenureAndBackgroundSignals: { type: Type.STRING },
+                      publicEmail: { type: Type.STRING, nullable: true },
+                      contactNumber: { type: Type.STRING, nullable: true },
                       contactAngle: { type: Type.STRING },
                       confidenceScore: { type: Type.INTEGER },
                       sourceIndex: { type: Type.INTEGER, nullable: true },
@@ -3291,6 +3600,7 @@ STRICT PROVENANCE RULES:
                       'currentTitle',
                       'roleType',
                       'department',
+                      'targetRoles',
                       'location',
                       'tenureAndBackgroundSignals',
                       'contactAngle',
@@ -3406,6 +3716,11 @@ STRICT PROVENANCE RULES:
         ])
       ).slice(0, 10);
 
+      const resolvedCompanyPhone =
+        typeof ov.companyPhone === 'string' && /[0-9]{6,}/.test(ov.companyPhone)
+          ? ov.companyPhone.trim()
+          : company.companyPhone || null;
+
       const nowIso = new Date().toISOString();
       const companyPatch = {
         domain: resolvedDomain,
@@ -3426,6 +3741,7 @@ STRICT PROVENANCE RULES:
         dateOfCreation: resolvedDateOfCreation,
         sicCodes: resolvedSicCodes,
         registeredOfficeAddress: resolvedAddress,
+        companyPhone: resolvedCompanyPhone,
         registryUrl: resB.data.registryUrl,
         recentHiringNews: ov.recentHiringNews?.trim() || null,
         headhuntingAngle: ov.headhuntingAngle?.trim() || company.headhuntingAngle,
@@ -3436,6 +3752,9 @@ STRICT PROVENANCE RULES:
             : company.sampleJobUrls,
         lastEnrichedAtUtc: nowIso,
       };
+
+      const mappedRolesLabel =
+        targetTitles.slice(0, 6).join(', ') || 'Software & Technology Engineering Roles';
 
       const serperFallbackDms = resA.organic
         .filter((o) => /linkedin\.com\/in\//i.test(o.link))
@@ -3456,10 +3775,13 @@ STRICT PROVENANCE RULES:
               : /cto|chief|vp|founder|director/i.test(currentTitle)
               ? 'Executive Leadership'
               : 'Engineering',
+            targetRoles: mappedRolesLabel,
             location: resolvedRegion,
             tenureAndBackgroundSignals:
               o.snippet?.trim() ||
               `Indexed LinkedIn profile for ${company.companyName} in ${resolvedRegion}.`,
+            publicEmail: null as string | null,
+            contactNumber: null as string | null,
             contactAngle: companyPatch.headhuntingAngle,
             confidenceScore: 86,
             sourceIndex: srcIdx >= 0 ? srcIdx : null,
@@ -3479,10 +3801,13 @@ STRICT PROVENANCE RULES:
                 currentTitle: `Statutory ${off.role}`,
                 roleType: 'Economic Buyer',
                 department: 'Executive Board',
+                targetRoles: mappedRolesLabel,
                 location: resolvedRegion,
                 tenureAndBackgroundSignals: off.appointedOn
                   ? `Official UK Companies House officer appointed ${off.appointedOn}.`
                   : 'Listed active UK Companies House officer.',
+                publicEmail: null as string | null,
+                contactNumber: null as string | null,
                 contactAngle: companyPatch.headhuntingAngle,
                 confidenceScore: 92,
                 sourceIndex: combinedSources.findIndex((s) => s.channel === 'company_registry'),
@@ -3497,8 +3822,11 @@ STRICT PROVENANCE RULES:
                 currentTitle: dm.roleTitle,
                 roleType: sanitizeRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
                 department: dm.department,
+                targetRoles: mappedRolesLabel,
                 location: resolvedRegion,
                 tenureAndBackgroundSignals: `Target seat overseeing ${mergedTechStack.slice(0, 3).join(', ') || 'delivery'} in ${resolvedRegion}.`,
+                publicEmail: null as string | null,
+                contactNumber: null as string | null,
                 contactAngle: companyPatch.headhuntingAngle,
                 confidenceScore: 52,
                 sourceIndex: null,
@@ -3517,6 +3845,18 @@ STRICT PROVENANCE RULES:
             ? combinedSources[item.sourceIndex]
             : null;
         const fromSnippet = Boolean(item.fromPublicSnippet && (srcObj || item.rawSnippet));
+        const cleanPublicEmail =
+          typeof item.publicEmail === 'string' &&
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.publicEmail.trim())
+            ? item.publicEmail.trim()
+            : '';
+        const computedEmail =
+          cleanPublicEmail || inferServerEmail(fullName, resolvedDomain, resolvedPattern);
+        const directPhone =
+          typeof item.contactNumber === 'string' && /[0-9]{6,}/.test(item.contactNumber)
+            ? item.contactNumber.trim()
+            : '';
+        const resolvedPhone = directPhone || resolvedCompanyPhone || '';
         const individualQuery = `site:linkedin.com/in "${cleanCompany}" "${
           fromSnippet ? fullName : currentTitle
         }"${locClause}`;
@@ -3527,12 +3867,14 @@ STRICT PROVENANCE RULES:
           currentTitle,
           roleType: sanitizeRoleType(item.roleType || currentTitle),
           department: (item.department || 'Leadership').trim(),
+          targetRoles: (item.targetRoles || mappedRolesLabel).trim(),
           location: (item.location || resolvedRegion || (isZa ? 'South Africa' : 'UK')).trim(),
           tenureAndBackgroundSignals: (
             item.tenureAndBackgroundSignals ||
             `Oversight of ${mergedTechStack.slice(0, 3).join(', ') || 'product & talent delivery'} in ${resolvedRegion}.`
           ).trim(),
-          inferredEmail: inferServerEmail(fullName, resolvedDomain, resolvedPattern),
+          inferredEmail: computedEmail,
+          contactNumber: resolvedPhone,
           contactAngle: (item.contactAngle || companyPatch.headhuntingAngle).trim(),
           outreachStatus: 'Not Contacted' as const,
           notes: '',
@@ -3550,7 +3892,11 @@ STRICT PROVENANCE RULES:
           provenance: {
             fullNameAndTitle: fromSnippet ? ('snippet' as const) : ('inferred' as const),
             locationAndSignals: fromSnippet ? ('snippet' as const) : ('inferred' as const),
-            inferredEmail: 'inferred' as const,
+            inferredEmail: cleanPublicEmail ? ('snippet' as const) : ('inferred' as const),
+            contactNumber:
+              directPhone || resolvedCompanyPhone
+                ? ('snippet' as const)
+                : ('inferred' as const),
             contactAngle: 'inferred' as const,
           },
         };
@@ -3569,6 +3915,7 @@ STRICT PROVENANCE RULES:
           providerLabel: `Live Multi-Channel Enrichment (${liveChannelsCount}/4 channels returned data)`,
           executedAtUtc: nowIso,
           lastEnrichedAtUtc: nowIso,
+          companyContactNumber: resolvedCompanyPhone,
           primaryXrayQuery,
           primaryXrayUrl,
           secondaryXrayQuery,
@@ -3716,6 +4063,161 @@ STRICT PROVENANCE RULES:
         ok: false,
         error:
           err instanceof Error ? err.message : 'Unable to reach Zoho CRM webhook endpoint.',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/ats/export — CORS-safe SSRF-guarded Expertism_ATS Lead Publisher
+  // --------------------------------------------------------------------------
+  app.post('/api/ats/export', async (req, res) => {
+    try {
+      const { targetUrl, customHeaderName, customHeaderValue, payload } = (req.body || {}) as {
+        targetUrl?: string;
+        customHeaderName?: string;
+        customHeaderValue?: string;
+        payload?: {
+          companies?: unknown[];
+          contacts?: unknown[];
+          jobs?: unknown[];
+          leads?: unknown[];
+        };
+      };
+
+      if (!targetUrl || typeof targetUrl !== 'string' || !targetUrl.trim()) {
+        return res.status(400).json({ ok: false, error: 'Expertism_ATS endpoint URL is required.' });
+      }
+      if (
+        !payload ||
+        typeof payload !== 'object' ||
+        (!Array.isArray(payload.companies) && !Array.isArray(payload.leads))
+      ) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Valid ATS export payload with companies and job leads is required.',
+        });
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(targetUrl.trim());
+      } catch {
+        return res.status(400).json({ ok: false, error: 'Invalid Expertism_ATS URL format.' });
+      }
+
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        return res.status(400).json({
+          ok: false,
+          error: 'Expertism_ATS URL must use https:// or http:// protocol.',
+        });
+      }
+
+      const rawHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const normalizedHost = rawHost.startsWith('::ffff:') ? rawHost.slice(7) : rawHost;
+      const isBlockedHost =
+        normalizedHost === 'localhost' ||
+        normalizedHost === '0.0.0.0' ||
+        normalizedHost === '::1' ||
+        normalizedHost.endsWith('.local') ||
+        normalizedHost.endsWith('.internal') ||
+        normalizedHost.startsWith('127.') ||
+        normalizedHost.startsWith('10.') ||
+        normalizedHost.startsWith('192.168.') ||
+        normalizedHost.startsWith('169.254.') ||
+        normalizedHost.startsWith('fe80:') ||
+        normalizedHost.startsWith('fc') ||
+        normalizedHost.startsWith('fd') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalizedHost);
+
+      if (isBlockedHost) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Private or loopback ATS hosts are not permitted.',
+        });
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+      };
+
+      if (customHeaderName && typeof customHeaderName === 'string' && customHeaderName.trim()) {
+        const cleanHeader = customHeaderName.trim();
+        const forbiddenHeaders = new Set([
+          'host',
+          'content-length',
+          'connection',
+          'transfer-encoding',
+          'content-type',
+        ]);
+        if (!/^[A-Za-z0-9-]+$/.test(cleanHeader) || forbiddenHeaders.has(cleanHeader.toLowerCase())) {
+          return res.status(400).json({
+            ok: false,
+            error: 'Custom header name must use valid HTTP token characters (letters, numbers, hyphens).',
+          });
+        }
+        if (typeof customHeaderValue === 'string' && customHeaderValue.trim()) {
+          headers[cleanHeader] = customHeaderValue.trim();
+        }
+      }
+
+      const upstream = await fetch(parsedUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      const rawText = await upstream.text().catch(() => '');
+      const trimmedText = rawText.trim();
+
+      const looksLikeHtml =
+        contentType.includes('text/html') ||
+        /^<!doctype\s+html/i.test(trimmedText) ||
+        /^<html/i.test(trimmedText);
+
+      if (looksLikeHtml) {
+        return res.status(502).json({
+          ok: false,
+          status: upstream.status,
+          targetUrl: parsedUrl.toString(),
+          error:
+            'Target Expertism_ATS URL returned an HTML page instead of a JSON API response. Verify your endpoint path (e.g. /api/leads/import) or sign-in requirement on Expertism_ATS, or download/copy the JSON bundle from Export to ATS.',
+        });
+      }
+
+      if (!upstream.ok) {
+        return res.status(502).json({
+          ok: false,
+          status: upstream.status,
+          targetUrl: parsedUrl.toString(),
+          error: `Expertism_ATS returned HTTP ${upstream.status}${
+            trimmedText ? `: ${trimmedText.slice(0, 220)}` : ''
+          }`,
+        });
+      }
+
+      let upstreamResponse: unknown = trimmedText || null;
+      if (trimmedText) {
+        try {
+          upstreamResponse = JSON.parse(trimmedText);
+        } catch {
+          upstreamResponse = trimmedText.slice(0, 400);
+        }
+      }
+
+      return res.json({
+        ok: true,
+        status: upstream.status,
+        targetUrl: parsedUrl.toString(),
+        upstreamResponse,
+      });
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        error:
+          err instanceof Error ? err.message : 'Unable to reach Expertism_ATS endpoint.',
       });
     }
   });

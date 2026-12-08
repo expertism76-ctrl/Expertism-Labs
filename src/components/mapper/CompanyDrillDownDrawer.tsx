@@ -11,16 +11,19 @@ import {
   Loader2,
   Mail,
   Newspaper,
+  Phone,
   Plus,
   RefreshCw,
   Search,
   Send,
   ShieldAlert,
   Sparkles,
+  UploadCloud,
   UserCheck,
   X,
 } from 'lucide-react';
 import {
+  AtsSyncRecord,
   CompaniesHouseLookupResult,
   CompanyDecisionMakerIntel,
   CrmSyncRecord,
@@ -63,7 +66,12 @@ interface CompanyDrillDownDrawerProps {
   onSaveIntel: (companyKey: string, intel: CompanyDecisionMakerIntel) => void;
   onUpdateIntelMeta: (
     companyKey: string,
-    patch: Partial<Pick<CompanyDecisionMakerIntel, 'companyOutreachNotes' | 'preferredChannel'>>
+    patch: Partial<
+      Pick<
+        CompanyDecisionMakerIntel,
+        'companyOutreachNotes' | 'preferredChannel' | 'companyContactNumber'
+      >
+    >
   ) => void;
   onUpdateDecisionMaker: (
     companyKey: string,
@@ -80,6 +88,12 @@ interface CompanyDrillDownDrawerProps {
   isSendingToCrm: boolean;
   onSendToCrm: (company: MarketMapCompany) => Promise<{ ok: boolean; error?: string }>;
   onOpenApiSettings: () => void;
+  isAtsConfigured: boolean;
+  atsSentRecord: AtsSyncRecord | null;
+  isExportingToAts: boolean;
+  onExportCompanyToAts: (company: MarketMapCompany) => void;
+  cachedOutreach?: OutreachPack | null;
+  onSaveOutreach?: (companyKey: string, pack: OutreachPack) => void;
 }
 
 const ROLE_TYPES: DecisionMakerFormRoleType[] = [
@@ -112,7 +126,8 @@ function mapLegacyRoleType(raw: string): DecisionMakerFormRoleType {
 
 function buildBaselineIntel(
   company: MarketMapCompany,
-  country: MarketCountry
+  country: MarketCountry,
+  mappedRolesLabel = ''
 ): CompanyDecisionMakerIntel {
   const primaryXrayQuery = buildCompanyDecisionMakerXRayQuery({
     companyName: company.companyName,
@@ -165,6 +180,10 @@ function buildBaselineIntel(
       currentTitle: dm.roleTitle,
       roleType: mapLegacyRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
       department: dm.department || 'Engineering',
+      targetRoles:
+        mappedRolesLabel ||
+        company.exactJobTitlesFound.slice(0, 3).join(', ') ||
+        'Target Engineering Roles',
       location: company.region,
       tenureAndBackgroundSignals: `Mapped ${company.companyTier} engineering seat overseeing ${
         company.coreTechStack.slice(0, 3).join(', ') || 'core product engineering'
@@ -172,6 +191,7 @@ function buildBaselineIntel(
       inferredEmail: hasName
         ? inferEmailFromPattern(dm.personName!, company.emailPattern, company.domain)
         : '',
+      contactNumber: company.companyPhone || '',
       contactAngle: company.headhuntingAngle,
       outreachStatus: company.isClientDnp ? 'Do Not Contact' : 'Not Contacted',
       notes: '',
@@ -191,6 +211,7 @@ function buildBaselineIntel(
         fullNameAndTitle: 'inferred',
         locationAndSignals: 'inferred',
         inferredEmail: 'inferred',
+        contactNumber: company.companyPhone ? 'snippet' : 'inferred',
         contactAngle: 'inferred',
       },
     };
@@ -202,6 +223,7 @@ function buildBaselineIntel(
     provider: 'gemini_synthesis',
     providerLabel: 'Baseline Role Map (Ready for X-Ray Extraction)',
     executedAtUtc: new Date().toISOString(),
+    companyContactNumber: company.companyPhone || null,
     primaryXrayQuery,
     primaryXrayUrl: buildGoogleSearchUrl(primaryXrayQuery),
     secondaryXrayQuery,
@@ -230,6 +252,12 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
   isSendingToCrm,
   onSendToCrm,
   onOpenApiSettings,
+  isAtsConfigured,
+  atsSentRecord,
+  isExportingToAts,
+  onExportCompanyToAts,
+  cachedOutreach = null,
+  onSaveOutreach,
 }) => {
   const [drawerTab, setDrawerTab] = useState<'intel' | 'outreach'>('intel');
   const [chLookup, setChLookup] = useState<CompaniesHouseLookupResult | null>(null);
@@ -265,11 +293,22 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
   const inFlightCompanyKeyRef = useRef<string | null>(null);
+  const profileFormSectionRef = useRef<HTMLDivElement | null>(null);
 
   const country: MarketCountry =
     searchParams.country || (company?.currency === 'ZAR' ? 'ZA' : 'UK');
   const isZa = country === 'ZA';
   const currency = company?.currency || (isZa ? 'ZAR' : 'GBP');
+  const mappedRolesLabel = useMemo(
+    () =>
+      (searchParams.primaryTitles.length > 0
+        ? searchParams.primaryTitles
+        : expandedTitles
+      )
+        .slice(0, 5)
+        .join(', ') || 'Target Market Map Roles',
+    [searchParams.primaryTitles, expandedTitles]
+  );
 
   const activeRoleCriteria = useMemo<RoleNonNegotiableCriterion[]>(() => {
     const matrix = searchParams.roleSkillMatrix || [];
@@ -309,10 +348,24 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
       setLoadingXray(true);
       setXrayError(null);
 
+      let clientSerperKey = '';
+      try {
+        clientSerperKey = (
+          localStorage.getItem(STORAGE_SERPER_KEY) ||
+          (import.meta.env.VITE_SERPER_API_KEY as string | undefined) ||
+          ''
+        ).trim();
+      } catch {
+        clientSerperKey = '';
+      }
+
       try {
         const res = await fetch('/api/market-map/decision-maker-xray', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(clientSerperKey ? { 'X-Serper-Api-Key': clientSerperKey } : {}),
+          },
           body: JSON.stringify({
             country,
             company: targetCompany,
@@ -327,13 +380,21 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
           throw new Error(json.error || 'Decision-maker X-Ray extraction failed.');
         }
 
-        // Preserve any recruiter-saved outreach statuses/notes on matching names or titles if re-running
+        if (json.companyContactNumber) {
+          onUpdateCompany(targetCompany.normalizedKey, {
+            companyPhone: json.companyContactNumber,
+          });
+        }
+
+        // Preserve any recruiter-saved outreach statuses/notes/numbers on matching names or titles if re-running
         if (cachedIntel && cachedIntel.companyKey === targetCompany.normalizedKey) {
           const priorByName = new Map(
             cachedIntel.decisionMakers.map((d) => [d.fullName.toLowerCase(), d])
           );
           json.companyOutreachNotes = cachedIntel.companyOutreachNotes || '';
           json.preferredChannel = cachedIntel.preferredChannel || 'Email';
+          json.companyContactNumber =
+            json.companyContactNumber || cachedIntel.companyContactNumber || null;
           json.decisionMakers = json.decisionMakers.map((rec) => {
             const match = priorByName.get(rec.fullName.toLowerCase());
             if (!match) return rec;
@@ -343,6 +404,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
               notes: match.notes,
               isClientDnp: Boolean(match.isClientDnp),
               inferredEmail: match.inferredEmail || rec.inferredEmail,
+              contactNumber: match.contactNumber || rec.contactNumber || '',
+              targetRoles: rec.targetRoles || match.targetRoles,
             };
           });
         }
@@ -353,7 +416,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         const msg = err instanceof Error ? err.message : 'X-Ray extraction failed.';
         setXrayError(msg);
         if (!cachedIntel) {
-          const fallbackIntel = buildBaselineIntel(targetCompany, country);
+          const fallbackIntel = buildBaselineIntel(targetCompany, country, mappedRolesLabel);
           onSaveIntel(targetCompany.normalizedKey, fallbackIntel);
           setSelectedLeaderId(fallbackIntel.decisionMakers[0]?.id || null);
         }
@@ -371,7 +434,9 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
       searchParams.skills,
       searchParams.roleSkillMatrix,
       cachedIntel,
+      mappedRolesLabel,
       onSaveIntel,
+      onUpdateCompany,
     ]
   );
 
@@ -447,6 +512,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         );
         nextIntel.companyOutreachNotes = cachedIntel.companyOutreachNotes || '';
         nextIntel.preferredChannel = cachedIntel.preferredChannel || 'Email';
+        nextIntel.companyContactNumber =
+          nextIntel.companyContactNumber || cachedIntel.companyContactNumber || null;
         nextIntel.decisionMakers = nextIntel.decisionMakers.map((rec) => {
           const match = priorByName.get(rec.fullName.toLowerCase());
           if (!match) return rec;
@@ -456,6 +523,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
             notes: match.notes,
             isClientDnp: Boolean(match.isClientDnp),
             inferredEmail: match.inferredEmail || rec.inferredEmail,
+            contactNumber: match.contactNumber || rec.contactNumber || '',
+            targetRoles: rec.targetRoles || match.targetRoles,
           };
         });
       }
@@ -505,7 +574,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
   useEffect(() => {
     if (!company) return;
     setDrawerTab('intel');
-    setOutreach(null);
+    setOutreach(cachedOutreach || null);
     setOutreachError(null);
     setChLookup(null);
     setXrayError(null);
@@ -552,7 +621,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
 
   if (!company) return null;
 
-  const activeIntel = cachedIntel || buildBaselineIntel(company, country);
+  const activeIntel = cachedIntel || buildBaselineIntel(company, country, mappedRolesLabel);
+  const companyMainPhone = activeIntel.companyContactNumber || company.companyPhone || '';
   const leaders = activeIntel.decisionMakers;
   const effectiveSelectedId =
     selectedLeaderId && leaders.some((l) => l.id === selectedLeaderId)
@@ -594,6 +664,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         throw new Error(json.error || 'Failed to generate 360 outreach.');
       }
       setOutreach(json);
+      onSaveOutreach?.(company.normalizedKey, json);
     } catch (err) {
       setOutreachError(err instanceof Error ? err.message : 'Outreach generation failed.');
     } finally {
@@ -610,9 +681,11 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
       currentTitle: '',
       roleType: 'Hiring Manager',
       department: 'Engineering',
+      targetRoles: mappedRolesLabel,
       location: company.region,
       tenureAndBackgroundSignals: '',
       inferredEmail: '',
+      contactNumber: companyMainPhone,
       contactAngle: company.headhuntingAngle,
       outreachStatus: company.isClientDnp ? 'Do Not Contact' : 'Not Contacted',
       notes: '',
@@ -627,6 +700,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         fullNameAndTitle: 'inferred',
         locationAndSignals: 'inferred',
         inferredEmail: 'inferred',
+        contactNumber: companyMainPhone ? 'snippet' : 'inferred',
         contactAngle: 'inferred',
       },
     };
@@ -663,11 +737,13 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
       currentTitle: `Statutory ${officer.role}`,
       roleType: 'Economic Buyer',
       department: 'Executive Board',
+      targetRoles: mappedRolesLabel,
       location: chLookup?.locality || company.region,
       tenureAndBackgroundSignals: officer.appointedOn
         ? `UK Companies House statutory officer appointed ${officer.appointedOn}.`
         : 'Listed as active UK Companies House statutory officer.',
       inferredEmail: inferEmailFromPattern(cleanName, company.emailPattern, company.domain),
+      contactNumber: companyMainPhone,
       contactAngle: `Executive-level 360 BD approach leveraging ${company.companyName}'s active ${company.coreTechStack
         .slice(0, 3)
         .join(', ')} hiring footprint.`,
@@ -686,6 +762,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         fullNameAndTitle: 'snippet',
         locationAndSignals: 'snippet',
         inferredEmail: 'inferred',
+        contactNumber: companyMainPhone ? 'snippet' : 'inferred',
         contactAngle: 'inferred',
       },
     });
@@ -890,6 +967,45 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                     </>
                   )}
                 </button>
+
+                <button
+                  type="button"
+                  disabled={isExportingToAts}
+                  onClick={() => onExportCompanyToAts(company)}
+                  title={
+                    isAtsConfigured
+                      ? `Export ${company.companyName}, contacts, and job leads to Expertism_ATS`
+                      : 'Configure Expertism_ATS URL and export this company lead'
+                  }
+                  className={`h-9 px-3.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-60 ${
+                    atsSentRecord
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                      : 'bg-white border-teal-700 text-teal-900 hover:bg-teal-50'
+                  }`}
+                >
+                  {isExportingToAts ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700" />
+                      <span>Exporting...</span>
+                    </>
+                  ) : atsSentRecord ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>ATS ✓</span>
+                      <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                        {new Date(atsSentRecord.exportedAtUtc).toLocaleTimeString('en-GB', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <UploadCloud className="w-3.5 h-3.5 text-teal-700" />
+                      <span>Export to ATS</span>
+                    </>
+                  )}
+                </button>
               </div>
 
               <div className="text-[11px] font-mono tabular-nums text-slate-500">
@@ -1052,6 +1168,240 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-slate-50/40">
           {drawerTab === 'intel' ? (
             <>
+              {/* Decision-Makers & Hiring Managers Contacts Directory (Immediately Visible on Click) */}
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
+                <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                      <UserCheck className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                      <span>
+                        Decision-Makers &amp; Hiring Managers Contacts ({leaders.length})
+                      </span>
+                      {(loadingXray || enrichingLive) && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>Extracting contacts...</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                      Mapped Positions: <span className="font-medium text-slate-700">{mappedRolesLabel}</span>
+                    </p>
+                  </div>
+
+                  {/* Company Switchboard / Main Phone Quick Control */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap">
+                      Switchboard:
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="tel"
+                        aria-label="Company switchboard phone number"
+                        value={companyMainPhone}
+                        onChange={(e) => {
+                          const nextPhone = e.target.value;
+                          onUpdateCompany(company.normalizedKey, { companyPhone: nextPhone });
+                          onUpdateIntelMeta(company.normalizedKey, {
+                            companyContactNumber: nextPhone,
+                          });
+                        }}
+                        placeholder="Add switchboard tel..."
+                        className="w-36 h-7 px-2 rounded-md border border-slate-300 bg-white font-mono text-[11px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700"
+                      />
+                      {companyMainPhone && (
+                        <button
+                          type="button"
+                          onClick={() => copyText('company-phone', companyMainPhone)}
+                          title="Copy switchboard number"
+                          className="h-7 px-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                        >
+                          {copiedField === 'company-phone' ? (
+                            <Check className="w-3 h-3 text-teal-700" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {loadingXray && !cachedIntel ? (
+                  <div className="p-4 space-y-2">
+                    <div className="h-8 rounded bg-slate-100 animate-pulse" />
+                    <div className="h-8 rounded bg-slate-100 animate-pulse" />
+                    <div className="h-8 rounded bg-slate-100 animate-pulse" />
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50/40 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          <th className="py-2 pl-4 pr-2">Contact Name</th>
+                          <th className="py-2 px-2">Title &amp; Map Position</th>
+                          <th className="py-2 px-2">Email Address</th>
+                          <th className="py-2 px-2">Contact Number</th>
+                          <th className="py-2 pl-2 pr-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {leaders.map((dm) => {
+                          const isSelected = dm.id === effectiveSelectedId;
+                          const isSnippet = dm.provenance.fullNameAndTitle === 'snippet';
+                          const effectivePhone = dm.contactNumber || companyMainPhone || '';
+                          const safeSrc = sanitizeExternalUrl(dm.sourceUrl);
+                          return (
+                            <tr
+                              key={`dir-${dm.id}`}
+                              onClick={() => setSelectedLeaderId(dm.id)}
+                              className={`cursor-pointer transition-colors ${
+                                isSelected ? 'bg-teal-50/50' : 'hover:bg-slate-50/80'
+                              }`}
+                            >
+                              <td className="py-2.5 pl-4 pr-2 align-top">
+                                <div className="font-semibold text-slate-900">
+                                  {dm.fullName || 'Unnamed Contact'}
+                                </div>
+                                <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
+                                  <span
+                                    className={
+                                      isSnippet
+                                        ? 'font-semibold text-teal-700'
+                                        : 'text-slate-400'
+                                    }
+                                  >
+                                    {isSnippet ? 'Verified Profile' : 'Target Seat'}
+                                  </span>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="text-slate-500">{dm.roleType}</span>
+                                </div>
+                              </td>
+
+                              <td className="py-2.5 px-2 align-top">
+                                <div className="font-medium text-slate-800">{dm.currentTitle}</div>
+                                <div className="text-[10px] text-slate-500 mt-0.5 line-clamp-1">
+                                  {dm.targetRoles || mappedRolesLabel}
+                                </div>
+                              </td>
+
+                              <td
+                                className="py-2.5 px-2 align-top"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {dm.inferredEmail ? (
+                                  <div className="flex items-center gap-1">
+                                    <a
+                                      href={`mailto:${dm.inferredEmail}`}
+                                      className="font-mono text-[11px] text-teal-800 hover:underline truncate max-w-[175px]"
+                                      title={dm.inferredEmail}
+                                    >
+                                      {dm.inferredEmail}
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyText(`dir-email-${dm.id}`, dm.inferredEmail)}
+                                      className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 cursor-pointer shrink-0"
+                                      title="Copy email"
+                                    >
+                                      {copiedField === `dir-email-${dm.id}` ? (
+                                        <Check className="w-3 h-3 text-teal-700" />
+                                      ) : (
+                                        <Copy className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-slate-400 italic">
+                                    Needs name ({company.emailPattern})
+                                  </span>
+                                )}
+                              </td>
+
+                              <td
+                                className="py-2.5 px-2 align-top"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="tel"
+                                    aria-label={`Contact number for ${dm.fullName || dm.currentTitle}`}
+                                    value={effectivePhone}
+                                    onChange={(e) =>
+                                      onUpdateDecisionMaker(company.normalizedKey, dm.id, {
+                                        contactNumber: e.target.value,
+                                      })
+                                    }
+                                    placeholder="Add tel..."
+                                    className="w-28 h-7 px-2 rounded border border-slate-200 bg-white font-mono text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-teal-700 tabular-nums"
+                                  />
+                                  {effectivePhone && (
+                                    <>
+                                      <a
+                                        href={`tel:${effectivePhone.replace(/\s+/g, '')}`}
+                                        title={`Call ${effectivePhone}`}
+                                        className="p-1 rounded text-teal-700 hover:bg-teal-50 shrink-0"
+                                      >
+                                        <Phone className="w-3 h-3" />
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() => copyText(`dir-tel-${dm.id}`, effectivePhone)}
+                                        title="Copy contact number"
+                                        className="p-1 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 cursor-pointer shrink-0"
+                                      >
+                                        {copiedField === `dir-tel-${dm.id}` ? (
+                                          <Check className="w-3 h-3 text-teal-700" />
+                                        ) : (
+                                          <Copy className="w-3 h-3" />
+                                        )}
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+
+                              <td
+                                className="py-2.5 pl-2 pr-4 align-top text-right whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="inline-flex items-center gap-1.5">
+                                  {safeSrc && (
+                                    <a
+                                      href={safeSrc}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      title="Open verified public profile source"
+                                      className="p-1 rounded text-teal-700 hover:bg-teal-50"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5" />
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedLeaderId(dm.id);
+                                      setShowAllLeaders(false);
+                                      profileFormSectionRef.current?.scrollIntoView({
+                                        behavior: 'smooth',
+                                        block: 'start',
+                                      });
+                                    }}
+                                    className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                                  >
+                                    Edit
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
               {/* Company Overview & Registry Intel Form */}
               <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -1450,7 +1800,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
               </div>
 
               {/* Structured Decision-Maker Intelligence Form */}
-              <div className="space-y-3">
+              <div ref={profileFormSectionRef} className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold text-slate-900">
@@ -1674,8 +2024,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                             </div>
                           </div>
 
-                          {/* Row 2: Role Type & Location */}
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {/* Row 2: Role Type, Target Position Scope & Location */}
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                             <div>
                               <label
                                 htmlFor={`dm-roletype-${dm.id}`}
@@ -1699,6 +2049,27 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                                   </option>
                                 ))}
                               </select>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor={`dm-target-roles-${dm.id}`}
+                                className="block text-xs font-medium text-slate-700 mb-1"
+                              >
+                                Mapped Position(s) Owned
+                              </label>
+                              <input
+                                id={`dm-target-roles-${dm.id}`}
+                                type="text"
+                                value={dm.targetRoles || mappedRolesLabel}
+                                onChange={(e) =>
+                                  onUpdateDecisionMaker(company.normalizedKey, dm.id, {
+                                    targetRoles: e.target.value,
+                                  })
+                                }
+                                placeholder="Positions hired from Market Map"
+                                className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:border-teal-700"
+                              />
                             </div>
 
                             <div>
@@ -1763,8 +2134,8 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                             />
                           </div>
 
-                          {/* Row 4: Inferred Corporate Email & Outreach Status */}
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {/* Row 4: Email Address, Contact Number & Outreach Status */}
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                             <div>
                               <div className="flex items-center justify-between gap-2 mb-1">
                                 <label
@@ -1773,8 +2144,16 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                                 >
                                   Corporate Email
                                 </label>
-                                <span className="text-[11px] text-amber-700 font-medium">
-                                  Inferred ({company.emailPattern})
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    dm.provenance.inferredEmail === 'snippet'
+                                      ? 'text-teal-700'
+                                      : 'text-amber-700'
+                                  }`}
+                                >
+                                  {dm.provenance.inferredEmail === 'snippet'
+                                    ? 'Public Snippet'
+                                    : `Pattern (${company.emailPattern})`}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1.5">
@@ -1788,7 +2167,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                                     })
                                   }
                                   placeholder={`name@${company.domain}`}
-                                  className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:border-teal-700"
+                                  className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:border-teal-700"
                                 />
                                 <button
                                   type="button"
@@ -1797,9 +2176,68 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                                     copyText(`email-${dm.id}`, dm.inferredEmail)
                                   }
                                   className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer shrink-0"
-                                  title="Copy inferred email"
+                                  title="Copy email"
                                 >
                                   {copiedField === `email-${dm.id}` ? (
+                                    <Check className="w-3.5 h-3.5 text-teal-700" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <label
+                                  htmlFor={`dm-phone-${dm.id}`}
+                                  className="text-xs font-medium text-slate-700"
+                                >
+                                  Contact Number
+                                </label>
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    dm.provenance.contactNumber === 'snippet' &&
+                                    (dm.contactNumber || companyMainPhone)
+                                      ? 'text-teal-700'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {dm.contactNumber
+                                    ? dm.provenance.contactNumber === 'snippet'
+                                      ? 'Verified / Switchboard'
+                                      : 'Saved'
+                                    : companyMainPhone
+                                    ? 'Switchboard'
+                                    : 'Add Direct / DDI'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  id={`dm-phone-${dm.id}`}
+                                  type="tel"
+                                  value={dm.contactNumber ?? companyMainPhone}
+                                  onChange={(e) =>
+                                    onUpdateDecisionMaker(company.normalizedKey, dm.id, {
+                                      contactNumber: e.target.value,
+                                    })
+                                  }
+                                  placeholder={isZa ? '+27 11 ...' : '+44 20 ...'}
+                                  className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:border-teal-700 tabular-nums"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!(dm.contactNumber || companyMainPhone)}
+                                  onClick={() =>
+                                    copyText(
+                                      `phone-${dm.id}`,
+                                      dm.contactNumber || companyMainPhone
+                                    )
+                                  }
+                                  className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 cursor-pointer shrink-0"
+                                  title="Copy contact number"
+                                >
+                                  {copiedField === `phone-${dm.id}` ? (
                                     <Check className="w-3.5 h-3.5 text-teal-700" />
                                   ) : (
                                     <Copy className="w-3.5 h-3.5" />

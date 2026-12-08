@@ -13,7 +13,9 @@ import {
   Search,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Table as TableIcon,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import {
@@ -50,6 +52,10 @@ interface MarketResultsWorkspaceProps {
   onBulkSendToCrm: (companies: MarketMapCompany[]) => Promise<void>;
   onCancelBulkCrm: () => void;
   onOpenApiSettings: () => void;
+  isAtsConfigured: boolean;
+  isExportingToAts: boolean;
+  onExportToAts: (companies: MarketMapCompany[], scopedLabel?: string) => void;
+  onOpenAtsModal: (companies?: MarketMapCompany[], scopedLabel?: string) => void;
 }
 
 type SortKey = 'urgency' | 'roles' | 'salary' | 'daysOpen' | 'name';
@@ -85,6 +91,10 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
   onBulkSendToCrm,
   onCancelBulkCrm,
   onOpenApiSettings,
+  isAtsConfigured,
+  isExportingToAts,
+  onExportToAts,
+  onOpenAtsModal,
 }) => {
   const effectiveCountry: MarketCountry = activeMap?.params.country || country || 'UK';
   const meta = MARKET_META[effectiveCountry];
@@ -565,6 +575,64 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
                 <span>Send Filtered to CRM ({tabRows.length})</span>
               </button>
             )}
+
+            <div className="inline-flex items-center rounded-lg overflow-hidden shadow-xs shrink-0">
+              <button
+                type="button"
+                disabled={
+                  isExportingToAts ||
+                  (selectedFilteredCompanies.length === 0 && companies.length === 0)
+                }
+                onClick={() => {
+                  if (selectedFilteredCompanies.length > 0) {
+                    onExportToAts(
+                      selectedFilteredCompanies,
+                      `Selected (${selectedFilteredCompanies.length})`
+                    );
+                  } else {
+                    onExportToAts(companies, `Full Map (${companies.length})`);
+                  }
+                }}
+                title={
+                  isAtsConfigured
+                    ? 'Publish companies, contact people, and job leads to Expertism_ATS'
+                    : 'Configure Expertism_ATS URL and publish job leads'
+                }
+                className="h-9 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer tabular-nums disabled:cursor-not-allowed"
+              >
+                {isExportingToAts ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UploadCloud className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isExportingToAts
+                    ? 'Exporting to ATS...'
+                    : selectedFilteredCompanies.length > 0
+                    ? `Export Selected to ATS (${selectedFilteredCompanies.length})`
+                    : `Export to ATS (${companies.length})`}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={companies.length === 0}
+                onClick={() =>
+                  onOpenAtsModal(
+                    selectedFilteredCompanies.length > 0
+                      ? selectedFilteredCompanies
+                      : undefined,
+                    selectedFilteredCompanies.length > 0
+                      ? `Selected (${selectedFilteredCompanies.length})`
+                      : undefined
+                  )
+                }
+                aria-label="Configure Expertism_ATS Export"
+                title="Preview leads, configure Expertism_ATS URL, or download JSON"
+                className="h-9 px-2 border-l border-teal-600 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white inline-flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
             <button
               type="button"

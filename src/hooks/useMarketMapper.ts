@@ -1,14 +1,19 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import {
+  AtsExportSettings,
+  AtsLeadExportPayload,
+  AtsSyncRecord,
   CompanyDecisionMakerIntel,
   CrmSyncRecord,
+  ExpertismTransferEnvelopeV1,
   ExtractedDecisionMakerRecord,
   MARKET_META,
   MarketCountry,
   MarketMapCompany,
   MarketMapPreset,
   MarketMapSearchParams,
+  OutreachPack,
   SavedMarketMap,
   SweepMetadata,
   ZohoCrmSettings,
@@ -21,6 +26,18 @@ import {
   readZohoCrmSettings,
   saveZohoCrmSettings,
 } from '../utils/crmWebhook';
+import {
+  buildAtsLeadExportPayload,
+  buildUnifiedTransferEnvelope,
+  clearAtsSettings,
+  dispatchAtsExport,
+  formatTransferCountsSummary,
+  PostMessageHandoffResult,
+  readAtsSettings,
+  saveAtsSettings,
+  sendPayloadViaPostMessage,
+  STORAGE_ATS_HISTORY_KEY,
+} from '../utils/atsExport';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 import { buildDefaultMarketPresets } from '../data/defaultPresets';
@@ -29,7 +46,9 @@ const STORAGE_MAPS_KEY = 'expertism_saved_market_maps_v1';
 const STORAGE_ACTIVE_ID_KEY = 'expertism_active_market_map_id_v1';
 const STORAGE_DNP_KEY = 'expertism_client_dnp_keys_v1';
 const STORAGE_DM_INTEL_KEY = 'expertism_dm_xray_intel_v1';
+const STORAGE_OUTREACH_KEY = 'expertism_outreach_packs_v1';
 const STORAGE_CRM_SENT_KEY = 'expertism_crm_sent_companies_v1';
+const STORAGE_ATS_SENT_KEY = 'expertism_ats_sent_companies_v1';
 const STORAGE_PRESETS_KEY = 'expertism_market_presets_v1';
 const STORAGE_PRESETS_INIT_KEY = 'expertism_market_presets_initialized_v1';
 const STORAGE_PRESETS_DELETED_BUILTIN_KEY = 'expertism_deleted_builtin_presets_v1';
@@ -560,6 +579,18 @@ export function useMarketMapper() {
   });
   const cancelBulkCrmRef = useRef(false);
 
+  const [atsSettings, setAtsSettings] = useState<AtsExportSettings>(() => readAtsSettings());
+  const [lastAtsExport, setLastAtsExport] = useState<AtsSyncRecord | null>(() =>
+    readStorageJson<AtsSyncRecord | null>(STORAGE_ATS_HISTORY_KEY, null)
+  );
+  const [atsSentByCompany, setAtsSentByCompany] = useState<Record<string, AtsSyncRecord>>(() =>
+    readStorageJson<Record<string, AtsSyncRecord>>(STORAGE_ATS_SENT_KEY, {})
+  );
+  const [isExportingToAts, setIsExportingToAts] = useState(false);
+  const [outreachByCompany, setOutreachByCompany] = useState<Record<string, OutreachPack>>(() =>
+    readStorageJson<Record<string, OutreachPack>>(STORAGE_OUTREACH_KEY, {})
+  );
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_MAPS_KEY, JSON.stringify(savedMaps));
@@ -600,6 +631,34 @@ export function useMarketMapper() {
       // Ignore storage quota errors cleanly
     }
   }, [crmSentByCompany]);
+
+  useEffect(() => {
+    try {
+      if (lastAtsExport) {
+        localStorage.setItem(STORAGE_ATS_HISTORY_KEY, JSON.stringify(lastAtsExport));
+      } else {
+        localStorage.removeItem(STORAGE_ATS_HISTORY_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [lastAtsExport]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ATS_SENT_KEY, JSON.stringify(atsSentByCompany));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [atsSentByCompany]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_OUTREACH_KEY, JSON.stringify(outreachByCompany));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [outreachByCompany]);
 
   useEffect(() => {
     try {
@@ -1003,7 +1062,12 @@ export function useMarketMapper() {
   const updateCompanyDmIntelMeta = useCallback(
     (
       companyKey: string,
-      patch: Partial<Pick<CompanyDecisionMakerIntel, 'companyOutreachNotes' | 'preferredChannel'>>
+      patch: Partial<
+        Pick<
+          CompanyDecisionMakerIntel,
+          'companyOutreachNotes' | 'preferredChannel' | 'companyContactNumber'
+        >
+      >
     ) => {
       setDecisionMakerIntelByCompany((prev) => {
         const existing = prev[companyKey];
@@ -1149,22 +1213,48 @@ export function useMarketMapper() {
         return;
       }
 
-      const payloadRows = activeCompanies.slice(0, 50).map((c) => ({
-        company_id: `uk-${c.normalizedKey}`,
-        company_name: c.companyName,
-        domain: c.domain,
-        companies_house_number: c.companyNumber,
-        uk_hq_city: c.region,
-        company_stage: c.companyTier,
-        total_open_tech_roles: c.openRoleCount,
-        internal_ta_bottleneck_detected: (c.daysOpen || 0) >= 30,
-        lead_score_0_to_100: c.bdUrgencyScore,
-        priority_tier:
-          c.bdUrgencyScore >= 80 ? 'HOT' : c.bdUrgencyScore >= 55 ? 'WARM' : 'MONITOR',
-        recommended_pitch_angle: c.headhuntingAngle,
-        is_active_client: Boolean(c.isClientDnp),
-        non_poach_active: Boolean(c.isClientDnp),
-      }));
+      const payloadRows = activeCompanies.slice(0, 50).map((c) => {
+        const intel = decisionMakerIntelByCompany[c.normalizedKey];
+        const contactsForJsonb =
+          intel && intel.decisionMakers.length > 0
+            ? intel.decisionMakers.map((dm) => ({
+                name: dm.fullName,
+                title: dm.currentTitle,
+                role_type: dm.roleType,
+                email: dm.inferredEmail,
+                phone: dm.contactNumber || intel.companyContactNumber || c.companyPhone || '',
+                target_roles: dm.targetRoles || '',
+                source_url: dm.sourceUrl,
+              }))
+            : c.decisionMakers.map((dm) => ({
+                name: dm.personName || `Target ${dm.roleTitle}`,
+                title: dm.roleTitle,
+                role_type: dm.decisionMakerType,
+                department: dm.department,
+              }));
+        return {
+          company_id: `uk-${c.normalizedKey}`,
+          company_name: c.companyName,
+          domain: c.domain,
+          companies_house_number: c.companyNumber,
+          uk_hq_city: c.region,
+          company_stage: c.companyTier,
+          total_open_tech_roles: c.openRoleCount,
+          roles_open_over_30_days: c.exactJobTitlesFound,
+          internal_ta_bottleneck_detected: (c.daysOpen || 0) >= 30,
+          lead_score_0_to_100: c.bdUrgencyScore,
+          priority_tier:
+            c.bdUrgencyScore >= 80
+              ? 'P1_IMMEDIATE'
+              : c.bdUrgencyScore >= 55
+              ? 'P2_THIS_WEEK'
+              : 'P3_MONITOR',
+          target_decision_makers: contactsForJsonb,
+          recommended_pitch_angle: c.headhuntingAngle,
+          is_active_client: Boolean(c.isClientDnp),
+          non_poach_active: Boolean(c.isClientDnp),
+        };
+      });
 
       const { error } = await supabase
         .from('uk_bd_leads')
@@ -1686,6 +1776,256 @@ export function useMarketMapper() {
     cancelBulkCrmRef.current = true;
   }, []);
 
+  const updateAtsSettings = useCallback((next: AtsExportSettings) => {
+    const saved = saveAtsSettings(next);
+    setAtsSettings(saved);
+    return saved;
+  }, []);
+
+  const resetAtsSettings = useCallback(() => {
+    const cleared = clearAtsSettings();
+    setAtsSettings(cleared);
+  }, []);
+
+  const saveCompanyOutreachPack = useCallback((companyKey: string, pack: OutreachPack) => {
+    setOutreachByCompany((prev) => ({
+      ...prev,
+      [companyKey]: pack,
+    }));
+  }, []);
+
+  const buildTransferEnvelopeForCompanies = useCallback(
+    (
+      targetCompanies: MarketMapCompany[],
+      excludeClientDnp = true
+    ): ExpertismTransferEnvelopeV1 => {
+      const filtered = excludeClientDnp
+        ? targetCompanies.filter((c) => !c.isClientDnp)
+        : targetCompanies;
+      return buildUnifiedTransferEnvelope({
+        activeMap,
+        companies: filtered,
+        decisionMakerIntelByCompany,
+        outreachByCompany,
+        searchParams: activeMap?.params || params,
+        expandedTitles: activeExpandedTitles,
+      });
+    },
+    [activeMap, decisionMakerIntelByCompany, outreachByCompany, params, activeExpandedTitles]
+  );
+
+  const buildAtsPayloadForCompanies = useCallback(
+    (targetCompanies: MarketMapCompany[], excludeClientDnp = true): AtsLeadExportPayload => {
+      const filtered = excludeClientDnp
+        ? targetCompanies.filter((c) => !c.isClientDnp)
+        : targetCompanies;
+      return buildAtsLeadExportPayload({
+        activeMap,
+        companies: filtered,
+        decisionMakerIntelByCompany,
+        outreachByCompany,
+        searchParams: activeMap?.params || params,
+        expandedTitles: activeExpandedTitles,
+      });
+    },
+    [activeMap, decisionMakerIntelByCompany, outreachByCompany, params, activeExpandedTitles]
+  );
+
+  const sendToAtsWindow = useCallback(
+    (
+      targetCompanies: MarketMapCompany[],
+      options?: {
+        overrideSettings?: AtsExportSettings;
+        excludeClientDnp?: boolean;
+      }
+    ): Promise<PostMessageHandoffResult> => {
+      const effectiveSettings = options?.overrideSettings
+        ? saveAtsSettings(options.overrideSettings)
+        : atsSettings;
+
+      if (options?.overrideSettings) {
+        setAtsSettings(effectiveSettings);
+      }
+
+      const excludeDnp =
+        options?.excludeClientDnp ?? effectiveSettings.excludeClientDnp ?? true;
+      const filteredTargets = excludeDnp
+        ? targetCompanies.filter((c) => !c.isClientDnp)
+        : targetCompanies;
+
+      const envelope = buildTransferEnvelopeForCompanies(filteredTargets, false);
+
+      if (filteredTargets.length === 0) {
+        toast.info('No eligible companies to send to Expertism_ATS.');
+        return Promise.resolve({
+          ok: false,
+          reason: 'invalid_url',
+          exportedAt: envelope.exportedAt,
+          counts: {
+            clients: 0,
+            contacts: 0,
+            jobs: 0,
+            candidates: 0,
+            submissions: 0,
+            resumes: 0,
+            emailTemplates: 0,
+          },
+          error: 'No eligible companies selected for export.',
+        });
+      }
+
+      setIsExportingToAts(true);
+      // Invoke window.open synchronously inside click call stack before awaiting promise
+      const promise = sendPayloadViaPostMessage({
+        targetUrl: effectiveSettings.appOrEndpointUrl,
+        payload: envelope,
+      });
+
+      return promise.then((res) => {
+        setIsExportingToAts(false);
+        if (res.ok) {
+          const record: AtsSyncRecord = {
+            exportedAtUtc: res.exportedAt,
+            targetUrl: res.targetUrl || effectiveSettings.appOrEndpointUrl,
+            companyCount: res.counts.clients,
+            contactCount: res.counts.contacts,
+            jobCount: res.counts.jobs,
+          };
+          setLastAtsExport(record);
+          setAtsSentByCompany((prev) => {
+            const next = { ...prev };
+            for (const c of filteredTargets) {
+              const matchedClient = envelope.data.clients.find(
+                (cl) => cl.id === (c.normalizedKey || c.id)
+              );
+              const matchedJobsCount = envelope.data.jobs.filter(
+                (j) => j.clientId === (c.normalizedKey || c.id)
+              ).length;
+              next[c.normalizedKey] = {
+                exportedAtUtc: res.exportedAt,
+                targetUrl: record.targetUrl,
+                companyCount: 1,
+                contactCount: matchedClient?.contacts.length || c.decisionMakers.length,
+                jobCount: matchedJobsCount || c.exactJobTitlesFound.length,
+              };
+            }
+            return next;
+          });
+          toast.success(
+            `Sent to Expertism_ATS (${formatTransferCountsSummary(res.counts)})`
+          );
+        } else {
+          toast.warning('Direct Expertism_ATS handoff did not complete', {
+            description: res.error,
+          });
+        }
+        return res;
+      });
+    },
+    [atsSettings, buildTransferEnvelopeForCompanies]
+  );
+
+  const publishMapToAts = useCallback(
+    async (
+      targetCompanies: MarketMapCompany[],
+      options?: {
+        overrideSettings?: AtsExportSettings;
+        excludeClientDnp?: boolean;
+        onMissingConfig?: () => void;
+      }
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      summary?: AtsLeadExportPayload['summary'];
+      targetUrl?: string;
+    }> => {
+      const effectiveSettings = options?.overrideSettings
+        ? saveAtsSettings(options.overrideSettings)
+        : atsSettings;
+
+      if (options?.overrideSettings) {
+        setAtsSettings(effectiveSettings);
+      }
+
+      if (!effectiveSettings.appOrEndpointUrl.trim()) {
+        options?.onMissingConfig?.();
+        return {
+          ok: false,
+          error: 'Enter your Expertism_ATS app URL or API endpoint first.',
+        };
+      }
+
+      const excludeDnp =
+        options?.excludeClientDnp ?? effectiveSettings.excludeClientDnp ?? true;
+      const filteredTargets = excludeDnp
+        ? targetCompanies.filter((c) => !c.isClientDnp)
+        : targetCompanies;
+
+      if (filteredTargets.length === 0) {
+        toast.info('No eligible companies to export to Expertism_ATS.');
+        return { ok: false, error: 'No eligible companies to export.' };
+      }
+
+      const payload = buildAtsPayloadForCompanies(filteredTargets, false);
+      setIsExportingToAts(true);
+      try {
+        const res = await dispatchAtsExport({
+          settings: effectiveSettings,
+          payload,
+        });
+
+        if (!res.ok) {
+          toast.error('Failed to publish leads to Expertism_ATS', {
+            description: res.error,
+          });
+          return { ok: false, error: res.error };
+        }
+
+        const record: AtsSyncRecord = {
+          exportedAtUtc: res.exportedAt,
+          targetUrl: res.targetUrl || effectiveSettings.appOrEndpointUrl,
+          companyCount: payload.summary.companyCount,
+          contactCount: payload.summary.contactCount,
+          jobCount: payload.summary.jobCount,
+        };
+        setLastAtsExport(record);
+        setAtsSentByCompany((prev) => {
+          const next = { ...prev };
+          for (const c of filteredTargets) {
+            next[c.normalizedKey] = {
+              exportedAtUtc: res.exportedAt,
+              targetUrl: record.targetUrl,
+              companyCount: 1,
+              contactCount:
+                payload.contacts.filter((ct) => ct.companyExternalId === c.normalizedKey)
+                  .length || c.decisionMakers.length,
+              jobCount:
+                payload.jobs.filter((jb) => jb.companyExternalId === c.normalizedKey).length ||
+                c.exactJobTitlesFound.length,
+            };
+          }
+          return next;
+        });
+
+        if (effectiveSettings.alsoSyncSupabase && isSupabaseConfigured) {
+          void syncActiveMapToSupabase();
+        }
+
+        toast.success(
+          `Published ${payload.summary.companyCount} companies, ${payload.summary.contactCount} contacts & ${payload.summary.jobCount} job leads to Expertism_ATS`
+        );
+        return {
+          ok: true,
+          summary: payload.summary,
+          targetUrl: record.targetUrl,
+        };
+      } finally {
+        setIsExportingToAts(false);
+      }
+    },
+    [atsSettings, buildAtsPayloadForCompanies, syncActiveMapToSupabase]
+  );
+
   return {
     savedMaps,
     activeMap,
@@ -1737,5 +2077,17 @@ export function useMarketMapper() {
     sendCompanyToCrm,
     bulkSendToCrm,
     cancelBulkSendToCrm,
+    atsSettings,
+    updateAtsSettings,
+    resetAtsSettings,
+    lastAtsExport,
+    atsSentByCompany,
+    isExportingToAts,
+    outreachByCompany,
+    saveCompanyOutreachPack,
+    buildTransferEnvelopeForCompanies,
+    buildAtsPayloadForCompanies,
+    sendToAtsWindow,
+    publishMapToAts,
   };
 }

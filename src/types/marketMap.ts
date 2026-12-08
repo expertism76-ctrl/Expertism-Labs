@@ -84,6 +84,7 @@ export interface MarketMapCompany {
   dateOfCreation?: string | null;
   sicCodes?: string[];
   registeredOfficeAddress?: string | null;
+  companyPhone?: string | null;
   recentHiringNews?: string | null;
   registryUrl?: string | null;
   liveJobListings?: EnrichedJobListing[];
@@ -269,9 +270,11 @@ export interface ExtractedDecisionMakerRecord {
   currentTitle: string;
   roleType: DecisionMakerFormRoleType;
   department: string;
+  targetRoles?: string;
   location: string;
   tenureAndBackgroundSignals: string;
   inferredEmail: string;
+  contactNumber?: string;
   contactAngle: string;
   outreachStatus: OutreachStatus;
   notes: string;
@@ -286,7 +289,8 @@ export interface ExtractedDecisionMakerRecord {
   provenance: {
     fullNameAndTitle: FieldProvenance;
     locationAndSignals: FieldProvenance;
-    inferredEmail: 'inferred';
+    inferredEmail: FieldProvenance;
+    contactNumber?: FieldProvenance;
     contactAngle: 'inferred';
   };
 }
@@ -298,6 +302,7 @@ export interface CompanyDecisionMakerIntel {
   providerLabel: string;
   executedAtUtc: string;
   lastEnrichedAtUtc?: string | null;
+  companyContactNumber?: string | null;
   primaryXrayQuery: string;
   primaryXrayUrl: string;
   secondaryXrayQuery: string;
@@ -365,6 +370,7 @@ export interface ZohoCrmWebhookPayload {
     domain: string;
     companyNumber: string | null;
     companyStatus: string | null;
+    companyPhone?: string | null;
     hqRegion: string;
     hiringStatus: HiringStatus;
     companyTier: CompanyTier;
@@ -382,10 +388,12 @@ export interface ZohoCrmWebhookPayload {
     title: string;
     roleType: string;
     department: string;
+    targetRoles?: string;
     location: string;
     snippetSignals: string;
     inferredEmailPattern: string;
     inferredEmail: string;
+    contactNumber?: string;
     outreachStatus: string;
     outreachNotes: string;
     confidenceScore: number;
@@ -393,3 +401,245 @@ export interface ZohoCrmWebhookPayload {
   }>;
 }
 
+export interface AtsExportSettings {
+  appOrEndpointUrl: string;
+  endpointPath: string;
+  customHeaderName?: string;
+  customHeaderValue?: string;
+  excludeClientDnp?: boolean;
+  alsoSyncSupabase?: boolean;
+}
+
+export interface AtsSyncRecord {
+  exportedAtUtc: string;
+  targetUrl: string;
+  companyCount: number;
+  contactCount: number;
+  jobCount: number;
+}
+
+export interface AtsExportCompanyRecord {
+  externalId: string;
+  companyName: string;
+  domain: string;
+  companyNumber: string | null;
+  companyStatus: string | null;
+  companyPhone: string | null;
+  region: string;
+  companyTier: CompanyTier;
+  hiringStatus: HiringStatus;
+  openRoleCount: number;
+  salaryRange: string;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  coreTechStack: string[];
+  estimatedEngTeamSize: string;
+  sicSector: string;
+  bdUrgencyScore: number;
+  headhuntingAngle: string;
+  recentHiringNews: string | null;
+  isClientDoNotPoach: boolean;
+  sourceLinks: string[];
+  leadStatus: 'LEAD';
+}
+
+export interface AtsExportContactRecord {
+  externalId: string;
+  companyExternalId: string;
+  companyName: string;
+  companyDomain: string;
+  name: string;
+  title: string;
+  roleType: string;
+  department: string;
+  targetRoles: string;
+  email: string;
+  phone: string;
+  location: string;
+  outreachStatus: string;
+  notes: string;
+  confidenceScore: number;
+  sourceUrl: string | null;
+  leadStatus: 'LEAD';
+}
+
+export interface AtsExportJobRecord {
+  externalId: string;
+  companyExternalId: string;
+  companyName: string;
+  companyDomain: string;
+  title: string;
+  location: string;
+  seniority: string;
+  salaryRange: string;
+  salaryMin: number | null;
+  salaryMax: number | null;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  daysOpen: number | null;
+  techStack: string[];
+  postedAt: string | null;
+  sourceUrl: string | null;
+  leadStatus: 'LEAD';
+  hiringStatus: HiringStatus;
+}
+
+export interface AtsExportLeadBundle {
+  leadType: 'COMPANY_JOB_LEAD';
+  leadStatus: 'LEAD';
+  companyName: string;
+  companyDomain: string;
+  companyPhone: string | null;
+  companyNumber: string | null;
+  region: string;
+  companyTier: CompanyTier;
+  hiringStatus: HiringStatus;
+  bdUrgencyScore: number;
+  salaryRange: string;
+  techStack: string[];
+  headhuntingAngle: string;
+  contacts: Array<{
+    name: string;
+    title: string;
+    roleType: string;
+    department: string;
+    email: string;
+    phone: string;
+    targetRoles: string;
+    sourceUrl: string | null;
+  }>;
+  jobs: Array<{
+    title: string;
+    location: string;
+    seniority: string;
+    salaryRange: string;
+    techStack: string[];
+    daysOpen: number | null;
+    sourceUrl: string | null;
+  }>;
+  sourceLinks: string[];
+}
+
+export interface AtsLeadExportPayload {
+  sourceApp: 'Expertism 360 Niche Recruitment Market Mapper';
+  targetApp: 'Expertism_ATS';
+  action: 'PUBLISH_MARKET_MAP_LEADS';
+  isTestPayload?: boolean;
+  exportedAt: string;
+  map: {
+    id: string;
+    name: string;
+    country: MarketCountry;
+    regions: string[];
+    primaryTitles: string[];
+    expandedTitles: string[];
+    skills: string[];
+    seniority: string;
+  };
+  summary: {
+    companyCount: number;
+    contactCount: number;
+    jobCount: number;
+  };
+  companies: AtsExportCompanyRecord[];
+  contacts: AtsExportContactRecord[];
+  jobs: AtsExportJobRecord[];
+  leads: AtsExportLeadBundle[];
+}
+
+export interface ExpertismTransferContact {
+  id: string;
+  name: string;
+  title: string;
+  roleType: string;
+  department: string;
+  targetRoles: string;
+  email: string;
+  phone: string;
+  location: string;
+  outreachStatus: string;
+  notes: string;
+  confidenceScore: number;
+  sourceUrl: string | null;
+}
+
+export interface ExpertismTransferClient {
+  id: string;
+  companyName: string;
+  domain: string;
+  companyNumber: string | null;
+  companyStatus: string | null;
+  companyPhone: string | null;
+  region: string;
+  companyTier: CompanyTier;
+  hiringStatus: HiringStatus;
+  openRoleCount: number;
+  salaryRange: string;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  coreTechStack: string[];
+  estimatedEngTeamSize: string;
+  sicSector: string;
+  bdUrgencyScore: number;
+  headhuntingAngle: string;
+  recentHiringNews: string | null;
+  isClientDoNotPoach: boolean;
+  sourceLinks: string[];
+  leadStatus: 'LEAD';
+  contacts: ExpertismTransferContact[];
+}
+
+export interface ExpertismTransferJob {
+  id: string;
+  clientId: string;
+  companyName: string;
+  companyDomain: string;
+  title: string;
+  location: string;
+  seniority: string;
+  salaryRange: string;
+  salaryMin: number | null;
+  salaryMax: number | null;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  daysOpen: number | null;
+  techStack: string[];
+  postedAt: string | null;
+  sourceUrl: string | null;
+  hiringStatus: HiringStatus;
+  status: 'LEAD';
+}
+
+export interface ExpertismTransferEmailTemplate {
+  id: string;
+  clientId: string;
+  companyName: string;
+  templateType: 'BD_PITCH' | 'CANDIDATE_HOOK';
+  subject: string;
+  body: string;
+}
+
+export interface ExpertismTransferEnvelopeV1 {
+  schema: 'expertism.transfer.v1';
+  sourceApp: 'Expertism Talent Hub';
+  targetApp: 'Expertism_ATS';
+  exportedAt: string;
+  mapContext: {
+    id: string;
+    name: string;
+    country: MarketCountry;
+    regions: string[];
+    primaryTitles: string[];
+    expandedTitles: string[];
+    skills: string[];
+    seniority: string;
+  };
+  data: {
+    clients: ExpertismTransferClient[];
+    jobs: ExpertismTransferJob[];
+    candidates: Record<string, unknown>[];
+    submissions: Record<string, unknown>[];
+    resumes: Record<string, unknown>[];
+    emailTemplates: ExpertismTransferEmailTemplate[];
+  };
+}

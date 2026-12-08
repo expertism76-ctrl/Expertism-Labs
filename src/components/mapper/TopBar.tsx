@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, Settings } from 'lucide-react';
+import { Download, Loader2, Settings, SlidersHorizontal, UploadCloud } from 'lucide-react';
 import { MarketCountry } from '../../types/marketMap';
 
 export type MapperTab = 'mapper' | 'saved' | 'sources';
@@ -12,7 +12,11 @@ interface TopBarProps {
   savedCount: number;
   hasActiveCompanies: boolean;
   isCrmConfigured: boolean;
+  isAtsConfigured: boolean;
+  isExportingToAts: boolean;
   onOpenApiSettings: () => void;
+  onOpenAtsModal: () => void;
+  onExportToAts: () => void;
   onExportCsv: () => void;
 }
 
@@ -24,7 +28,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   savedCount,
   hasActiveCompanies,
   isCrmConfigured,
+  isAtsConfigured,
+  isExportingToAts,
   onOpenApiSettings,
+  onOpenAtsModal,
+  onExportToAts,
   onExportCsv,
 }) => {
   return (
@@ -76,8 +84,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </nav>
 
-        {/* Zone 3: Market Switcher + API Settings + Primary Export Action */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Zone 3: Market Switcher + API Settings + Export to ATS + CSV Export */}
+        <div className="flex items-center gap-2 shrink-0">
           <div
             role="group"
             aria-label="Target Market Country"
@@ -115,14 +123,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                 ? 'API & Zoho CRM Settings (Webhook Configured)'
                 : 'API & Zoho CRM Settings (Configure Webhook)'
             }
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isCrmConfigured
                 ? 'bg-teal-50 border-teal-700 text-teal-900 hover:bg-teal-100'
                 : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
             }`}
           >
             <Settings className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">API Settings</span>
+            <span className="hidden lg:inline">API Settings</span>
             <span
               className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
                 isCrmConfigured
@@ -134,19 +142,48 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </button>
 
+          <div className="inline-flex items-center rounded-lg overflow-hidden shadow-xs shrink-0">
+            <button
+              type="button"
+              onClick={onExportToAts}
+              disabled={!hasActiveCompanies || isExportingToAts}
+              title={
+                isAtsConfigured
+                  ? 'Publish map companies, contact people, and job leads to Expertism_ATS'
+                  : 'Configure Expertism_ATS URL and publish map leads'
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+            >
+              {isExportingToAts ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <UploadCloud className="w-3.5 h-3.5" />
+              )}
+              <span>{isExportingToAts ? 'Exporting...' : 'Export to ATS'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAtsModal}
+              disabled={!hasActiveCompanies}
+              aria-label="Configure Expertism_ATS Export"
+              title="Configure Expertism_ATS endpoint or download JSON lead bundle"
+              className="inline-flex items-center justify-center px-2 py-2 border-l border-teal-600 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={onExportCsv}
             disabled={!hasActiveCompanies}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Export Full Market CSV</span>
-            <span className="sm:hidden">Export CSV</span>
+            <span className="hidden xl:inline">Export CSV</span>
           </button>
         </div>
       </div>
     </header>
   );
 };
-

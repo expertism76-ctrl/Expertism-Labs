@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Toaster } from 'sonner';
 import { TopBar, MapperTab } from './components/mapper/TopBar';
 import { ApiSettingsModal } from './components/mapper/ApiSettingsModal';
+import { ExportToAtsModal } from './components/mapper/ExportToAtsModal';
 import { MarketPresetsBar } from './components/mapper/MarketPresetsBar';
 import { SearchParameterBar } from './components/mapper/SearchParameterBar';
 import { BooleanExpansionPanel } from './components/mapper/BooleanExpansionPanel';
@@ -16,6 +17,15 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<MapperTab>('mapper');
   const [selectedCompanyKey, setSelectedCompanyKey] = useState<string | null>(null);
   const [isApiSettingsOpen, setIsApiSettingsOpen] = useState(false);
+  const [atsModalState, setAtsModalState] = useState<{
+    isOpen: boolean;
+    scopedCompanies: MarketMapCompany[] | null;
+    scopedLabel: string | null;
+  }>({
+    isOpen: false,
+    scopedCompanies: null,
+    scopedLabel: null,
+  });
 
   const {
     savedMaps,
@@ -68,10 +78,41 @@ export default function App() {
     sendCompanyToCrm,
     bulkSendToCrm,
     cancelBulkSendToCrm,
+    atsSettings,
+    updateAtsSettings,
+    resetAtsSettings,
+    lastAtsExport,
+    atsSentByCompany,
+    isExportingToAts,
+    outreachByCompany,
+    saveCompanyOutreachPack,
+    buildTransferEnvelopeForCompanies,
+    buildAtsPayloadForCompanies,
+    sendToAtsWindow,
+    publishMapToAts,
   } = useMarketMapper();
 
   const country = params.country || 'UK';
   const isCrmConfigured = Boolean(crmSettings.webhookUrl.trim());
+  const isAtsConfigured = Boolean(atsSettings.appOrEndpointUrl.trim());
+
+  const openAtsModal = (
+    scopedCompanies?: MarketMapCompany[],
+    scopedLabel?: string
+  ) => {
+    setAtsModalState({
+      isOpen: true,
+      scopedCompanies: scopedCompanies && scopedCompanies.length > 0 ? scopedCompanies : null,
+      scopedLabel: scopedLabel || null,
+    });
+  };
+
+  const handleExportToAts = (
+    targetCompanies: MarketMapCompany[],
+    scopedLabel?: string
+  ) => {
+    openAtsModal(targetCompanies, scopedLabel);
+  };
 
   const selectedCompany: MarketMapCompany | null = selectedCompanyKey
     ? activeCompanies.find((c) => c.normalizedKey === selectedCompanyKey) || null
@@ -87,7 +128,13 @@ export default function App() {
         savedCount={savedMaps.length}
         hasActiveCompanies={activeCompanies.length > 0}
         isCrmConfigured={isCrmConfigured}
+        isAtsConfigured={isAtsConfigured}
+        isExportingToAts={isExportingToAts}
         onOpenApiSettings={() => setIsApiSettingsOpen(true)}
+        onOpenAtsModal={() => openAtsModal()}
+        onExportToAts={() =>
+          handleExportToAts(activeCompanies, `Full Map (${activeCompanies.length})`)
+        }
         onExportCsv={exportActiveCsv}
       />
 
@@ -163,6 +210,10 @@ export default function App() {
               }
               onCancelBulkCrm={cancelBulkSendToCrm}
               onOpenApiSettings={() => setIsApiSettingsOpen(true)}
+              isAtsConfigured={isAtsConfigured}
+              isExportingToAts={isExportingToAts}
+              onExportToAts={(targets, label) => handleExportToAts(targets, label)}
+              onOpenAtsModal={(targets, label) => openAtsModal(targets, label)}
             />
           </>
         )}
@@ -226,6 +277,18 @@ export default function App() {
           })
         }
         onOpenApiSettings={() => setIsApiSettingsOpen(true)}
+        isAtsConfigured={isAtsConfigured}
+        atsSentRecord={
+          selectedCompany ? atsSentByCompany[selectedCompany.normalizedKey] || null : null
+        }
+        isExportingToAts={isExportingToAts}
+        onExportCompanyToAts={(company) =>
+          handleExportToAts([company], company.companyName)
+        }
+        cachedOutreach={
+          selectedCompany ? outreachByCompany[selectedCompany.normalizedKey] || null : null
+        }
+        onSaveOutreach={saveCompanyOutreachPack}
       />
 
       <ApiSettingsModal
@@ -236,7 +299,36 @@ export default function App() {
         onClose={() => setIsApiSettingsOpen(false)}
       />
 
+      <ExportToAtsModal
+        isOpen={atsModalState.isOpen}
+        onClose={() =>
+          setAtsModalState((prev) => ({
+            ...prev,
+            isOpen: false,
+          }))
+        }
+        mapName={activeMap?.name || 'Active Talent Market Map'}
+        allCompanies={activeCompanies}
+        scopedCompanies={atsModalState.scopedCompanies}
+        scopedLabel={atsModalState.scopedLabel}
+        atsSettings={atsSettings}
+        lastAtsExport={lastAtsExport}
+        isExporting={isExportingToAts}
+        onSaveSettings={updateAtsSettings}
+        onClearSettings={resetAtsSettings}
+        onBuildEnvelope={buildTransferEnvelopeForCompanies}
+        onBuildPayload={buildAtsPayloadForCompanies}
+        onSendToAtsWindow={sendToAtsWindow}
+        onPublish={(targets, opts) =>
+          publishMapToAts(targets, {
+            overrideSettings: opts.overrideSettings,
+            excludeClientDnp: opts.excludeClientDnp,
+          })
+        }
+      />
+
       <Toaster theme="light" richColors position="bottom-right" />
     </div>
   );
 }
+
