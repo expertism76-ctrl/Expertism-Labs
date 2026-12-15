@@ -117,12 +117,26 @@ export interface EnrichedSourceLink {
   channel: EnrichmentChannelId;
 }
 
+import type { JobDescriptionSections } from '../utils/jobDescriptionFormatter';
+
+export type { JobDescriptionSections };
+
 export interface EnrichedJobListing {
+  companyId?: string;
+  companyName?: string;
   title: string;
+  department?: string;
   location: string;
+  employmentType?: string;
+  workType?: string;
   postedAt: string | null;
   salaryLabel: string | null;
   url: string;
+  applyUrl?: string | null;
+  description?: string | null;
+  descriptionPlain?: string | null;
+  descriptionSummary?: string | null;
+  sections?: JobDescriptionSections;
 }
 
 export interface EnrichedRegistrySummary {
@@ -266,6 +280,8 @@ export interface GroundingCitation {
 
 export interface ExtractedDecisionMakerRecord {
   id: string;
+  companyId?: string;
+  companyName?: string;
   fullName: string;
   currentTitle: string;
   roleType: DecisionMakerFormRoleType;
@@ -420,14 +436,22 @@ export interface AtsSyncRecord {
 
 export interface AtsExportCompanyRecord {
   externalId: string;
+  company_id: string;
   companyName: string;
+  company_name: string;
+  name?: string;
   domain: string;
+  industry?: string;
+  website?: string;
+  location?: string;
+  notes?: string;
   companyNumber: string | null;
   companyStatus: string | null;
   companyPhone: string | null;
   region: string;
   companyTier: CompanyTier;
   hiringStatus: HiringStatus;
+  hasActiveVacancy?: boolean;
   openRoleCount: number;
   salaryRange: string;
   currency: 'GBP' | 'ZAR';
@@ -440,38 +464,68 @@ export interface AtsExportCompanyRecord {
   recentHiringNews: string | null;
   isClientDoNotPoach: boolean;
   sourceLinks: string[];
+  enrichedFields?: string[];
+  missingFields?: string[];
+  metadata?: Record<string, unknown>;
   leadStatus: 'LEAD';
 }
 
 export interface AtsExportContactRecord {
   externalId: string;
   companyExternalId: string;
+  company_id: string;
   companyName: string;
+  company_name: string;
+  client_name: string;
+  company: string;
   companyDomain: string;
   name: string;
+  full_name: string;
   title: string;
+  role: string;
+  job_title?: string;
   roleType: string;
+  seniority?: string;
   department: string;
   targetRoles: string;
   email: string;
   phone: string;
+  linkedinUrl?: string | null;
+  linkedin_url?: string | null;
   location: string;
   outreachStatus: string;
   notes: string;
   confidenceScore: number;
   sourceUrl: string | null;
+  source_url?: string | null;
+  isFallbackContact?: boolean;
+  enrichedFields?: string[];
+  missingFields?: string[];
   leadStatus: 'LEAD';
 }
 
 export interface AtsExportJobRecord {
   externalId: string;
   companyExternalId: string;
+  company_id: string;
+  contactExternalId?: string;
+  contact_id?: string;
+  contactName?: string;
   companyName: string;
+  company_name: string;
+  client_name: string;
+  company: string;
   companyDomain: string;
   title: string;
+  department?: string;
   location: string;
+  employmentType?: string;
+  employment_type?: string;
+  workType?: string;
+  work_type?: string;
   seniority: string;
   salaryRange: string;
+  salary_range?: string;
   salaryMin: number | null;
   salaryMax: number | null;
   currency: 'GBP' | 'ZAR';
@@ -480,47 +534,93 @@ export interface AtsExportJobRecord {
   techStack: string[];
   postedAt: string | null;
   sourceUrl: string | null;
+  applyUrl?: string | null;
+  apply_url?: string | null;
+  job_description?: string;
+  description?: string;
+  descriptionPlain?: string;
+  description_plain?: string;
+  descriptionSummary?: string;
+  description_summary?: string;
+  sections?: JobDescriptionSections;
   leadStatus: 'LEAD';
   hiringStatus: HiringStatus;
+  status?: 'LEAD';
 }
 
 export interface AtsExportLeadBundle {
-  leadType: 'COMPANY_JOB_LEAD';
+  leadType: 'COMPANY_JOB_LEAD' | 'EXISTING_HIRER_PROSPECT';
   leadStatus: 'LEAD';
+  companyExternalId?: string;
+  company_id?: string;
   companyName: string;
+  company_name?: string;
   companyDomain: string;
   companyPhone: string | null;
   companyNumber: string | null;
   region: string;
   companyTier: CompanyTier;
   hiringStatus: HiringStatus;
+  hasActiveVacancy?: boolean;
   bdUrgencyScore: number;
   salaryRange: string;
   techStack: string[];
   headhuntingAngle: string;
   contacts: Array<{
+    id?: string;
+    company_id: string;
+    company_name: string;
+    client_name?: string;
+    company: string;
     name: string;
+    full_name?: string;
     title: string;
+    role?: string;
     roleType: string;
+    seniority?: string;
     department: string;
     email: string;
     phone: string;
+    linkedinUrl?: string | null;
+    linkedin_url?: string | null;
     targetRoles: string;
     sourceUrl: string | null;
+    source_url?: string | null;
+    isFallbackContact?: boolean;
   }>;
   jobs: Array<{
+    id?: string;
+    company_id: string;
+    company_name: string;
+    client_name?: string;
+    contactId?: string;
+    contact_id?: string;
+    contactName?: string;
     title: string;
+    department?: string;
+    company?: string;
     location: string;
+    employmentType?: string;
+    workType?: string;
     seniority: string;
     salaryRange: string;
     techStack: string[];
     daysOpen: number | null;
     sourceUrl: string | null;
+    applyUrl?: string | null;
+    apply_url?: string | null;
+    description?: string;
+    descriptionPlain?: string;
+    description_plain?: string;
+    descriptionSummary?: string;
+    description_summary?: string;
+    sections?: JobDescriptionSections;
   }>;
   sourceLinks: string[];
 }
 
 export interface AtsLeadExportPayload {
+  schema?: 'expertism.transfer.v1';
   sourceApp: 'Expertism 360 Niche Recruitment Market Mapper';
   targetApp: 'Expertism_ATS';
   action: 'PUBLISH_MARKET_MAP_LEADS';
@@ -540,39 +640,71 @@ export interface AtsLeadExportPayload {
     companyCount: number;
     contactCount: number;
     jobCount: number;
+    activeVacancyCompanyCount?: number;
+    existingHirerCount?: number;
+    missingParentContactCount?: number;
+    missingParentJobCount?: number;
   };
+  clients?: ExpertismTransferClient[];
   companies: AtsExportCompanyRecord[];
   contacts: AtsExportContactRecord[];
   jobs: AtsExportJobRecord[];
-  leads: AtsExportLeadBundle[];
+  leads?: AtsExportLeadBundle[];
+  data?: ExpertismTransferEnvelopeV1['data'];
 }
 
 export interface ExpertismTransferContact {
   id: string;
+  companyId: string;
+  company_id: string;
+  companyName: string;
+  company_name: string;
+  client_name: string;
+  company: string;
+  companyDomain?: string;
   name: string;
+  full_name: string;
   title: string;
+  role: string;
+  job_title?: string;
   roleType: string;
+  seniority?: string;
   department: string;
   targetRoles: string;
   email: string;
   phone: string;
+  linkedinUrl?: string | null;
+  linkedin_url?: string | null;
   location: string;
   outreachStatus: string;
   notes: string;
   confidenceScore: number;
   sourceUrl: string | null;
+  source_url?: string | null;
+  isFallbackContact?: boolean;
+  enrichedFields?: string[];
+  missingFields?: string[];
 }
 
 export interface ExpertismTransferClient {
   id: string;
+  company_id: string;
   companyName: string;
+  company_name: string;
+  name: string;
   domain: string;
+  industry: string;
+  website: string;
+  location: string;
+  notes: string;
+  metadata?: Record<string, unknown>;
   companyNumber: string | null;
   companyStatus: string | null;
   companyPhone: string | null;
   region: string;
   companyTier: CompanyTier;
   hiringStatus: HiringStatus;
+  hasActiveVacancy?: boolean;
   openRoleCount: number;
   salaryRange: string;
   currency: 'GBP' | 'ZAR';
@@ -586,18 +718,38 @@ export interface ExpertismTransferClient {
   isClientDoNotPoach: boolean;
   sourceLinks: string[];
   leadStatus: 'LEAD';
-  contacts: ExpertismTransferContact[];
+  contacts?: ExpertismTransferContact[];
+  job_specs?: ExpertismTransferJob[];
+  enrichedFields?: string[];
+  missingFields?: string[];
+  enrichmentProvider?: string;
 }
 
 export interface ExpertismTransferJob {
   id: string;
   clientId: string;
+  companyId: string;
+  company_id: string;
+  contactId?: string;
+  contact_id?: string;
+  contactName?: string;
+  contactTitle?: string;
+  contactMatchReason?: string;
   companyName: string;
+  company_name: string;
+  client_name: string;
+  company: string;
   companyDomain: string;
   title: string;
+  department?: string;
   location: string;
+  employmentType?: string;
+  employment_type?: string;
+  workType?: string;
+  work_type?: string;
   seniority: string;
   salaryRange: string;
+  salary_range?: string;
   salaryMin: number | null;
   salaryMax: number | null;
   currency: 'GBP' | 'ZAR';
@@ -606,6 +758,15 @@ export interface ExpertismTransferJob {
   techStack: string[];
   postedAt: string | null;
   sourceUrl: string | null;
+  applyUrl?: string | null;
+  apply_url?: string | null;
+  job_description?: string;
+  description?: string;
+  descriptionPlain?: string;
+  description_plain?: string;
+  descriptionSummary?: string;
+  description_summary?: string;
+  sections?: JobDescriptionSections;
   hiringStatus: HiringStatus;
   status: 'LEAD';
 }
@@ -613,7 +774,9 @@ export interface ExpertismTransferJob {
 export interface ExpertismTransferEmailTemplate {
   id: string;
   clientId: string;
+  company_id?: string;
   companyName: string;
+  company_name?: string;
   templateType: 'BD_PITCH' | 'CANDIDATE_HOOK';
   subject: string;
   body: string;
@@ -634,12 +797,172 @@ export interface ExpertismTransferEnvelopeV1 {
     skills: string[];
     seniority: string;
   };
+  clients?: ExpertismTransferClient[];
+  contacts?: ExpertismTransferContact[];
+  jobs?: ExpertismTransferJob[];
   data: {
     clients: ExpertismTransferClient[];
+    contacts: ExpertismTransferContact[];
     jobs: ExpertismTransferJob[];
     candidates: Record<string, unknown>[];
     submissions: Record<string, unknown>[];
     resumes: Record<string, unknown>[];
     emailTemplates: ExpertismTransferEmailTemplate[];
   };
+}
+
+export type ContactMatchReason =
+  | 'role_title_match'
+  | 'hiring_manager_match'
+  | 'primary_company_contact'
+  | 'fallback_contact';
+
+export interface RestructuredFieldAudit {
+  enrichedFields: string[];
+  missingFields: string[];
+}
+
+export interface RestructuredContact {
+  id: string;
+  companyId: string;
+  companyName: string;
+  name: string;
+  jobTitle: string;
+  roleType: string;
+  seniority: string;
+  department: string;
+  targetRoles: string;
+  phone: string;
+  email: string;
+  linkedinUrl: string | null;
+  location: string;
+  outreachStatus: string;
+  notes: string;
+  isFallbackContact: boolean;
+  sourceMetadata: {
+    confidenceScore: number;
+    sourceUrl: string | null;
+    sourceTitle: string | null;
+    sourceChannel: string | null;
+    provenance: 'live_enriched' | 'cached_intel' | 'mapper_baseline' | 'fallback_contact';
+  };
+  audit: RestructuredFieldAudit;
+}
+
+export interface RestructuredJobSpec {
+  id: string;
+  companyId: string;
+  contactId: string;
+  contactName: string;
+  contactTitle: string;
+  contactMatchReason: ContactMatchReason;
+  companyName: string;
+  companyDomain: string;
+  title: string;
+  department: string;
+  location: string;
+  employmentType: string;
+  workType: string;
+  seniority: string;
+  salaryRange: string;
+  salaryMin: number | null;
+  salaryMax: number | null;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  daysOpen: number | null;
+  techStack: string[];
+  postedAt: string | null;
+  sourceUrl: string | null;
+  applyUrl?: string | null;
+  descriptionPlain: string;
+  descriptionSummary: string;
+  sections: JobDescriptionSections;
+  hiringStatus: HiringStatus;
+  status: 'LEAD';
+}
+
+export interface RestructuredCompanyRecord {
+  id: string;
+  normalizedKey: string;
+  companyName: string;
+  domain: string;
+  industry: string;
+  website: string;
+  location: string;
+  notes: string;
+  companyNumber: string | null;
+  companyStatus: string | null;
+  companyPhone: string | null;
+  registeredOfficeAddress: string | null;
+  region: string;
+  companyTier: CompanyTier;
+  hiringStatus: HiringStatus;
+  has_active_vacancy: boolean;
+  openRoleCount: number;
+  salaryRange: string;
+  currency: 'GBP' | 'ZAR';
+  compType: 'ANNUAL' | 'DAY_RATE';
+  coreTechStack: string[];
+  estimatedEngTeamSize: string;
+  sicSector: string;
+  bdUrgencyScore: number;
+  headhuntingAngle: string;
+  recentHiringNews: string | null;
+  registryUrl: string | null;
+  isClientDoNotPoach: boolean;
+  sourceLinks: string[];
+  enrichmentProvider: string;
+  lastEnrichedAtUtc: string | null;
+  audit: RestructuredFieldAudit;
+  contacts: RestructuredContact[];
+  job_specs: RestructuredJobSpec[];
+}
+
+export interface RestructuredLeadBundle {
+  generatedAt: string;
+  deduplicatedFromCount: number;
+  companies: RestructuredCompanyRecord[];
+  contacts: RestructuredContact[];
+  jobSpecs: RestructuredJobSpec[];
+  warnings: string[];
+  summary: {
+    companyCount: number;
+    activeVacancyCompanyCount: number;
+    existingHirerCount: number;
+    contactCount: number;
+    linkedContactCount: number;
+    missingParentContactCount: number;
+    namedContactCount: number;
+    fallbackContactCount: number;
+    jobSpecCount: number;
+    linkedJobSpecCount: number;
+    missingParentJobCount: number;
+    enrichedCompaniesCount: number;
+    enrichedContactsCount: number;
+    contactsWithEmail: number;
+    contactsWithPhone: number;
+    contactsWithLinkedIn: number;
+  };
+}
+
+export interface EnrichmentPassProgress {
+  active: boolean;
+  total: number;
+  completed: number;
+  enrichedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  currentCompanyName: string | null;
+}
+
+export interface BatchPublishProgress {
+  active: boolean;
+  target: 'ats' | 'crm';
+  totalBatches: number;
+  completedBatches: number;
+  totalCompanies: number;
+  processedCompanies: number;
+  succeededCompanies: number;
+  failedCompanies: number;
+  currentBatchLabel: string | null;
 }

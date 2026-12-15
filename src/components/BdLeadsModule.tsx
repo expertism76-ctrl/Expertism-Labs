@@ -11,10 +11,14 @@ import {
   PoundSterling,
   Eye,
   ExternalLink,
+  Mail,
+  Phone,
+  Linkedin,
 } from 'lucide-react';
-import { UkBdLead, PriorityTier } from '../types/database';
+import { UkBdLead, PriorityTier, DbContactRecord } from '../types/database';
 import { CreateBdLeadInput } from '../hooks/useExpertismData';
 import { formatGbp } from '../lib/supabase';
+import { sanitizeExternalUrl } from '../utils/marketMapUtils';
 import {
   Dialog,
   DialogContent,
@@ -26,6 +30,7 @@ import {
 
 interface BdLeadsModuleProps {
   bdLeads: UkBdLead[];
+  contacts?: DbContactRecord[];
   loading: boolean;
   onToggleNonPoach: (lead: UkBdLead, enable: boolean) => Promise<boolean>;
   onCreateLead: (input: CreateBdLeadInput) => Promise<boolean>;
@@ -33,6 +38,7 @@ interface BdLeadsModuleProps {
 
 export const BdLeadsModule: React.FC<BdLeadsModuleProps> = ({
   bdLeads,
+  contacts = [],
   loading,
   onToggleNonPoach,
   onCreateLead,
@@ -68,6 +74,16 @@ export const BdLeadsModule: React.FC<BdLeadsModuleProps> = ({
   const selectedLead = selectedLeadId
     ? bdLeads.find((l) => l.id === selectedLeadId) || null
     : null;
+
+  const selectedLeadContacts = selectedLead
+    ? contacts.filter(
+        (c) =>
+          (c.company_uuid && c.company_uuid === selectedLead.id) ||
+          (c.company_name &&
+            selectedLead.company_name &&
+            c.company_name.trim().toLowerCase() === selectedLead.company_name.trim().toLowerCase())
+      )
+    : [];
 
   const handleToggle = async (lead: UkBdLead, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -484,6 +500,71 @@ export const BdLeadsModule: React.FC<BdLeadsModuleProps> = ({
               {selectedLead.ready_to_send_hook && (
                 <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 italic">
                   &ldquo;{selectedLead.ready_to_send_hook}&rdquo;
+                </div>
+              )}
+
+              {selectedLeadContacts.length > 0 && (
+                <div className="pt-2 border-t border-slate-800 space-y-2">
+                  <span className="text-[10px] font-mono uppercase text-emerald-400 font-bold block">
+                    Exported Contacts ({selectedLeadContacts.length})
+                  </span>
+                  <div className="space-y-1.5">
+                    {selectedLeadContacts.map((ct) => {
+                      const safeLi = sanitizeExternalUrl(ct.linkedin_url);
+                      const safeSrc = sanitizeExternalUrl(ct.source_url);
+                      return (
+                        <div
+                          key={ct.id}
+                          className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-white">{ct.full_name}</span>
+                            {ct.job_title && (
+                              <span className="text-[10px] font-mono text-slate-400">
+                                {ct.job_title}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-slate-300">
+                            {ct.email && (
+                              <span className="inline-flex items-center gap-1">
+                                <Mail className="w-3 h-3 text-emerald-400" />
+                                {ct.email}
+                              </span>
+                            )}
+                            {ct.phone && (
+                              <span className="inline-flex items-center gap-1">
+                                <Phone className="w-3 h-3 text-emerald-400" />
+                                {ct.phone}
+                              </span>
+                            )}
+                            {safeLi && (
+                              <a
+                                href={safeLi}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 underline"
+                              >
+                                <Linkedin className="w-3 h-3" />
+                                LinkedIn
+                              </a>
+                            )}
+                            {safeSrc && (
+                              <a
+                                href={safeSrc}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200 underline"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Source
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 

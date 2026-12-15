@@ -12,6 +12,9 @@ import {
   Loader2,
   Sparkles,
   CheckCircle2,
+  ExternalLink,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   UkMarketBenchmark,
@@ -24,6 +27,7 @@ import {
 } from '../types/database';
 import { SaveJobInput } from '../hooks/useExpertismData';
 import { formatGbp } from '../lib/supabase';
+import { sanitizeExternalUrl } from '../utils/marketMapUtils';
 
 interface MarketIntelJobsModuleProps {
   benchmarks: UkMarketBenchmark[];
@@ -77,6 +81,9 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
   const [engagementType, setEngagementType] = useState<EngagementType>('PERM');
   const [feePct, setFeePct] = useState(20);
   const [status, setStatus] = useState<JobStatus>('OPEN');
+  const [descriptionPlain, setDescriptionPlain] = useState('');
+  const [applyUrl, setApplyUrl] = useState('');
+  const [expandedJobDescriptions, setExpandedJobDescriptions] = useState<Record<string, boolean>>({});
 
   // Market Intel Sync modal state
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
@@ -101,6 +108,8 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
     setEngagementType('PERM');
     setFeePct(20);
     setStatus('OPEN');
+    setDescriptionPlain('');
+    setApplyUrl('');
     setIsJobModalOpen(true);
   };
 
@@ -118,6 +127,8 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
     setEngagementType((job.engagement_type as EngagementType) || 'PERM');
     setFeePct(job.fee_percentage ?? 20);
     setStatus(job.status);
+    setDescriptionPlain(job.description_plain || job.description_summary || '');
+    setApplyUrl(job.apply_url || '');
     setIsJobModalOpen(true);
   };
 
@@ -140,6 +151,8 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
       client_budget_gbp: Number(budgetGbp) || 0,
       engagement_type: engagementType,
       fee_percentage: Number(feePct) || 20,
+      description_plain: descriptionPlain.trim() || null,
+      apply_url: applyUrl.trim() || null,
       status,
     });
     setSavingJob(false);
@@ -400,6 +413,25 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
             {jobs.map((job) => {
               const alerts = job.friction_alerts || [];
               const feasibility = job.feasibility_score_0_to_100;
+              const safeApplyUrl = sanitizeExternalUrl(job.apply_url);
+              const isDescExpanded = Boolean(expandedJobDescriptions[job.id]);
+              const sections = job.description_sections;
+              const hasFormattedDesc = Boolean(
+                job.description_summary ||
+                  job.description_plain ||
+                  sections?.overview ||
+                  sections?.responsibilities?.length ||
+                  sections?.requirements?.length ||
+                  sections?.benefits?.length
+              );
+              const displayCompanyName = job.uk_bd_leads?.company_name || job.company_name;
+              const budgetDisplay =
+                job.client_budget_gbp > 0
+                  ? formatGbp(
+                      job.client_budget_gbp,
+                      job.engagement_type === 'PERM' ? '/yr' : '/day'
+                    )
+                  : job.salary_label || 'TBC';
               return (
                 <div
                   key={job.id}
@@ -422,15 +454,21 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
                         <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-950 text-slate-300 border border-slate-800">
                           {job.engagement_type}
                         </span>
-                        {job.uk_bd_leads?.company_name && (
+                        {displayCompanyName && (
                           <span className="text-xs font-semibold text-teal-300">
-                            {job.uk_bd_leads.company_name}
+                            {displayCompanyName}
+                          </span>
+                        )}
+                        {job.contact_name && (
+                          <span className="text-[11px] font-mono text-slate-400">
+                            · Contact: {job.contact_name}
                           </span>
                         )}
                       </div>
 
                       <h3 className="text-base font-bold text-white">
-                        {job.seniority_level} {job.role_title}
+                        {job.seniority_level ? `${job.seniority_level} ` : ''}
+                        {job.role_title}
                       </h3>
 
                       <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400 font-mono">
@@ -438,10 +476,19 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
                         <span>
                           {job.work_model} ({job.onsite_days_per_week}d/wk onsite)
                         </span>
-                        <span className="text-emerald-400 font-bold">
-                          Budget: {formatGbp(job.client_budget_gbp, job.engagement_type === 'PERM' ? '/yr' : '/day')}
-                        </span>
+                        <span className="text-emerald-400 font-bold">Budget: {budgetDisplay}</span>
                         <span>Fee: {job.fee_percentage}%</span>
+                        {safeApplyUrl && (
+                          <a
+                            href={safeApplyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                          >
+                            <span>Source Spec</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
                       </div>
                     </div>
 
@@ -470,6 +517,87 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Clean formatted job description */}
+                  {hasFormattedDesc && (
+                    <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3.5 space-y-2 text-xs text-slate-300">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 font-bold">
+                          Formatted Job Specification
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedJobDescriptions((prev) => ({
+                              ...prev,
+                              [job.id]: !prev[job.id],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                        >
+                          <span>{isDescExpanded ? 'Hide Details' : 'Read Full Spec'}</span>
+                          {isDescExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      {job.description_summary && (
+                        <p className="leading-relaxed text-slate-200">{job.description_summary}</p>
+                      )}
+
+                      {isDescExpanded && (
+                        <div className="pt-2 border-t border-slate-800 space-y-2.5 text-[11px]">
+                          {sections?.overview ? (
+                            <p className="leading-relaxed text-slate-300 whitespace-pre-line">
+                              {sections.overview}
+                            </p>
+                          ) : job.description_plain ? (
+                            <p className="leading-relaxed text-slate-300 whitespace-pre-line">
+                              {job.description_plain}
+                            </p>
+                          ) : null}
+
+                          {sections?.responsibilities && sections.responsibilities.length > 0 && (
+                            <div>
+                              <div className="font-semibold text-slate-200 mb-1">
+                                Responsibilities
+                              </div>
+                              <ul className="list-disc pl-4 space-y-0.5 text-slate-400">
+                                {sections.responsibilities.map((item, idx) => (
+                                  <li key={idx}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {sections?.requirements && sections.requirements.length > 0 && (
+                            <div>
+                              <div className="font-semibold text-slate-200 mb-1">Requirements</div>
+                              <ul className="list-disc pl-4 space-y-0.5 text-slate-400">
+                                {sections.requirements.map((item, idx) => (
+                                  <li key={idx}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {sections?.benefits && sections.benefits.length > 0 && (
+                            <div>
+                              <div className="font-semibold text-slate-200 mb-1">Benefits</div>
+                              <ul className="list-disc pl-4 space-y-0.5 text-slate-400">
+                                {sections.benefits.map((item, idx) => (
+                                  <li key={idx}>{item}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Friction Alert Badges */}
                   <div className="flex flex-wrap items-center gap-2">
@@ -687,6 +815,32 @@ export const MarketIntelJobsModule: React.FC<MarketIntelJobsModuleProps> = ({
                   value={techStackStr}
                   onChange={(e) => setTechStackStr(e.target.value)}
                   placeholder="Rust, Kubernetes, Terraform, Kafka, AWS"
+                  className="w-full bg-slate-950 text-white px-3 py-2.5 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">
+                  Job Description (Raw HTML/Markdown is automatically cleaned)
+                </label>
+                <textarea
+                  rows={4}
+                  value={descriptionPlain}
+                  onChange={(e) => setDescriptionPlain(e.target.value)}
+                  placeholder="Paste role overview, responsibilities, requirements, and benefits..."
+                  className="w-full bg-slate-950 text-white p-3 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-300 mb-1">
+                  Application / Source URL (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={applyUrl}
+                  onChange={(e) => setApplyUrl(e.target.value)}
+                  placeholder="https://..."
                   className="w-full bg-slate-950 text-white px-3 py-2.5 rounded-xl border border-slate-800 focus:outline-none focus:border-emerald-500"
                 />
               </div>

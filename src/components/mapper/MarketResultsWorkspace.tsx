@@ -607,7 +607,7 @@ export const MarketResultsWorkspace: React.FC<MarketResultsWorkspaceProps> = ({
                 )}
                 <span>
                   {isExportingToAts
-                    ? 'Exporting to ATS...'
+                    ? 'Exporting...'
                     : selectedFilteredCompanies.length > 0
                     ? `Export Selected to ATS (${selectedFilteredCompanies.length})`
                     : `Export to ATS (${companies.length})`}

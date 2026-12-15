@@ -1,9 +1,12 @@
 import {
+  BatchPublishProgress,
   CompanyDecisionMakerIntel,
   MARKET_META,
   MarketCountry,
   MarketMapCompany,
   MarketMapSearchParams,
+  RestructuredCompanyRecord,
+  RestructuredLeadBundle,
   ZohoCrmModule,
   ZohoCrmSettings,
   ZohoCrmWebhookPayload,
@@ -13,6 +16,7 @@ import {
   inferEmailFromPattern,
   sanitizeExternalUrl,
 } from './marketMapUtils';
+import { sanitizeTransferValue } from './atsExport';
 
 export const STORAGE_ZOHO_CRM_SETTINGS_KEY = 'expertism_zoho_crm_settings_v1';
 export const STORAGE_SERPER_KEY = 'expertism_serper_api_key_v1';
@@ -284,9 +288,307 @@ export function buildTestZohoPayload(settings: ZohoCrmSettings): ZohoCrmWebhookP
   };
 }
 
+export interface ZohoCrmRelationalBatchPayload {
+  schema: 'expertism.transfer.v1';
+  sourceApp: 'Expertism 360 Niche Recruitment Market Mapper';
+  targetApp: 'Expertism_ATS';
+  targetModule: ZohoCrmModule;
+  sentAt: string;
+  batch: {
+    index: number;
+    totalBatches: number;
+    companyCount: number;
+    contactCount: number;
+    jobSpecCount: number;
+  };
+  mapParameters: {
+    country: MarketCountry;
+    region: string;
+    jobTitles: string[];
+    skills: string[];
+    seniority: string;
+  };
+  companies: Array<{
+    company_id: string;
+    name: string;
+    domain: string;
+    company_number: string | null;
+    company_status: string | null;
+    phone: string | null;
+    hq_region: string;
+    company_tier: string;
+    hiring_status: string;
+    has_active_vacancy: boolean;
+    open_role_count: number;
+    salary_or_rate_range: string;
+    tech_stack: string[];
+    headhunting_angle: string;
+    recent_hiring_news: string | null;
+    is_client_do_not_poach: boolean;
+    source_links: string[];
+    enriched_fields: string[];
+    missing_fields: string[];
+    contacts: Array<{
+      contact_id: string;
+      company_id: string;
+      company_name: string;
+      company: string;
+      name: string;
+      full_name: string;
+      job_title: string;
+      role: string;
+      role_type: string;
+      seniority: string;
+      department: string;
+      target_roles: string;
+      phone: string;
+      email: string;
+      linkedin_url: string | null;
+      location: string;
+      outreach_status: string;
+      is_fallback_contact: boolean;
+      confidence_score: number;
+      source_url: string | null;
+      enriched_fields: string[];
+      missing_fields: string[];
+    }>;
+    job_specs: Array<{
+      job_spec_id: string;
+      company_id: string;
+      contact_id: string;
+      contact_name: string;
+      contact_title: string;
+      contact_match_reason: string;
+      title: string;
+      company: string;
+      location: string;
+      seniority: string;
+      salary_range: string;
+      tech_stack: string[];
+      days_open: number | null;
+      source_url: string | null;
+      apply_url: string | null;
+      description: string;
+      description_plain: string;
+      description_summary: string;
+      sections: {
+        overview: string | null;
+        responsibilities: string[];
+        requirements: string[];
+        benefits: string[];
+      };
+      status: 'LEAD';
+    }>;
+  }>;
+  contacts: Array<{
+    contact_id: string;
+    company_id: string;
+    company_name: string;
+    company: string;
+    name: string;
+    full_name: string;
+    job_title: string;
+    role: string;
+    role_type: string;
+    seniority: string;
+    department: string;
+    target_roles: string;
+    location: string;
+    phone: string;
+    email: string;
+    linkedin_url: string | null;
+    source_url: string | null;
+    is_fallback_contact: boolean;
+    confidence_score: number;
+  }>;
+  job_specs: Array<{
+    job_spec_id: string;
+    company_id: string;
+    contact_id: string;
+    company_name: string;
+    company: string;
+    contact_name: string;
+    title: string;
+    location: string;
+    seniority: string;
+    salary_range: string;
+    tech_stack: string[];
+    source_url: string | null;
+    apply_url: string | null;
+    description: string;
+    description_plain: string;
+    description_summary: string;
+    sections: {
+      overview: string | null;
+      responsibilities: string[];
+      requirements: string[];
+      benefits: string[];
+    };
+    status: 'LEAD';
+  }>;
+}
+
+export function buildZohoCrmBatchPayloadFromRestructured(args: {
+  companiesChunk: RestructuredCompanyRecord[];
+  batchIndex: number;
+  totalBatches: number;
+  searchParams: MarketMapSearchParams;
+  settings: ZohoCrmSettings;
+}): ZohoCrmRelationalBatchPayload {
+  const { companiesChunk, batchIndex, totalBatches, searchParams, settings } = args;
+  const country: MarketCountry = searchParams.country || 'UK';
+  const flatContacts: ZohoCrmRelationalBatchPayload['contacts'] = [];
+  const flatJobs: ZohoCrmRelationalBatchPayload['job_specs'] = [];
+
+  const mappedCompanies = companiesChunk.map((c) => {
+    const mappedContacts = c.contacts.map((ct) => {
+      flatContacts.push({
+        contact_id: ct.id,
+        company_id: c.id,
+        company_name: c.companyName,
+        company: c.companyName,
+        name: ct.name,
+        full_name: ct.name,
+        job_title: ct.jobTitle,
+        role: ct.jobTitle,
+        role_type: ct.roleType,
+        seniority: ct.seniority,
+        department: ct.department,
+        target_roles: ct.targetRoles,
+        location: ct.location,
+        phone: ct.phone,
+        email: ct.email,
+        linkedin_url: ct.linkedinUrl,
+        source_url: ct.sourceMetadata.sourceUrl,
+        is_fallback_contact: ct.isFallbackContact,
+        confidence_score: ct.sourceMetadata.confidenceScore,
+      });
+      return {
+        contact_id: ct.id,
+        company_id: c.id,
+        company_name: c.companyName,
+        company: c.companyName,
+        name: ct.name,
+        full_name: ct.name,
+        job_title: ct.jobTitle,
+        role: ct.jobTitle,
+        role_type: ct.roleType,
+        seniority: ct.seniority,
+        department: ct.department,
+        target_roles: ct.targetRoles,
+        phone: ct.phone,
+        email: ct.email,
+        linkedin_url: ct.linkedinUrl,
+        location: ct.location,
+        outreach_status: ct.outreachStatus,
+        is_fallback_contact: ct.isFallbackContact,
+        confidence_score: ct.sourceMetadata.confidenceScore,
+        source_url: ct.sourceMetadata.sourceUrl,
+        enriched_fields: ct.audit.enrichedFields,
+        missing_fields: ct.audit.missingFields,
+      };
+    });
+
+    const mappedJobs = c.job_specs.map((jb) => {
+      const resolvedUrl = jb.applyUrl || jb.sourceUrl;
+      flatJobs.push({
+        job_spec_id: jb.id,
+        company_id: c.id,
+        contact_id: jb.contactId,
+        company_name: c.companyName,
+        company: c.companyName,
+        contact_name: jb.contactName,
+        title: jb.title,
+        location: jb.location,
+        seniority: jb.seniority,
+        salary_range: jb.salaryRange,
+        tech_stack: jb.techStack,
+        source_url: jb.sourceUrl,
+        apply_url: resolvedUrl,
+        description: jb.descriptionPlain,
+        description_plain: jb.descriptionPlain,
+        description_summary: jb.descriptionSummary,
+        sections: jb.sections,
+        status: 'LEAD',
+      });
+      return {
+        job_spec_id: jb.id,
+        company_id: c.id,
+        contact_id: jb.contactId,
+        contact_name: jb.contactName,
+        contact_title: jb.contactTitle,
+        contact_match_reason: jb.contactMatchReason,
+        title: jb.title,
+        company: c.companyName,
+        location: jb.location,
+        seniority: jb.seniority,
+        salary_range: jb.salaryRange,
+        tech_stack: jb.techStack,
+        days_open: jb.daysOpen,
+        source_url: jb.sourceUrl,
+        apply_url: resolvedUrl,
+        description: jb.descriptionPlain,
+        description_plain: jb.descriptionPlain,
+        description_summary: jb.descriptionSummary,
+        sections: jb.sections,
+        status: 'LEAD' as const,
+      };
+    });
+
+    return {
+      company_id: c.id,
+      name: c.companyName,
+      domain: c.domain,
+      company_number: c.companyNumber,
+      company_status: c.companyStatus,
+      phone: c.companyPhone,
+      hq_region: c.region,
+      company_tier: c.companyTier,
+      hiring_status: c.hiringStatus,
+      has_active_vacancy: c.has_active_vacancy,
+      open_role_count: c.openRoleCount,
+      salary_or_rate_range: c.salaryRange,
+      tech_stack: c.coreTechStack,
+      headhunting_angle: c.headhuntingAngle,
+      recent_hiring_news: c.recentHiringNews,
+      is_client_do_not_poach: c.isClientDoNotPoach,
+      source_links: c.sourceLinks,
+      enriched_fields: c.audit.enrichedFields,
+      missing_fields: c.audit.missingFields,
+      contacts: mappedContacts,
+      job_specs: mappedJobs,
+    };
+  });
+
+  return sanitizeTransferValue({
+    schema: 'expertism.transfer.v1',
+    sourceApp: 'Expertism 360 Niche Recruitment Market Mapper',
+    targetApp: 'Expertism_ATS',
+    targetModule: settings.targetModule,
+    sentAt: new Date().toISOString(),
+    batch: {
+      index: batchIndex + 1,
+      totalBatches,
+      companyCount: mappedCompanies.length,
+      contactCount: flatContacts.length,
+      jobSpecCount: flatJobs.length,
+    },
+    mapParameters: {
+      country,
+      region: searchParams.regions.join(', ') || MARKET_META[country].allRegion,
+      jobTitles: searchParams.primaryTitles,
+      skills: searchParams.skills,
+      seniority: searchParams.seniority,
+    },
+    companies: mappedCompanies,
+    contacts: flatContacts,
+    job_specs: flatJobs,
+  });
+}
+
 export async function dispatchZohoWebhook(args: {
   settings: ZohoCrmSettings;
-  payload: ZohoCrmWebhookPayload;
+  payload: ZohoCrmWebhookPayload | ZohoCrmRelationalBatchPayload;
 }): Promise<{ ok: boolean; status?: number; sentAt: string; error?: string }> {
   const webhookUrl = normalizeWebhookUrl(args.settings.webhookUrl);
   if (!webhookUrl) {
@@ -309,18 +611,51 @@ export async function dispatchZohoWebhook(args: {
       }),
     });
 
-    const data = (await res.json().catch(() => ({}))) as {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text().catch(() => '');
+    const trimmedText = rawText.trim();
+
+    if (
+      contentType.includes('text/html') ||
+      /^<(?:!doctype|html|head|body)\b/i.test(trimmedText)
+    ) {
+      return {
+        ok: false,
+        status: res.status,
+        sentAt: args.payload.sentAt,
+        error: 'Webhook proxy returned an HTML page instead of a JSON API response.',
+      };
+    }
+
+    let data: {
       ok?: boolean;
       status?: number;
       error?: string;
-    };
+      message?: string;
+    } = {};
 
-    if (!res.ok || !data.ok) {
+    if (trimmedText) {
+      try {
+        data = JSON.parse(trimmedText) as typeof data;
+      } catch {
+        return {
+          ok: false,
+          status: res.status,
+          sentAt: args.payload.sentAt,
+          error: `Webhook proxy returned non-JSON HTTP ${res.status}: ${trimmedText.slice(0, 180)}`,
+        };
+      }
+    }
+
+    if (!res.ok || data.ok !== true) {
       return {
         ok: false,
         status: data.status || res.status,
         sentAt: args.payload.sentAt,
-        error: data.error || `Webhook returned HTTP ${data.status || res.status}`,
+        error:
+          data.error ||
+          data.message ||
+          `Webhook endpoint did not confirm delivery (HTTP ${data.status || res.status})`,
       };
     }
 
@@ -336,4 +671,117 @@ export async function dispatchZohoWebhook(args: {
       error: err instanceof Error ? err.message : 'Network error dispatching CRM webhook.',
     };
   }
+}
+
+export async function dispatchZohoWebhookBatched(args: {
+  settings: ZohoCrmSettings;
+  bundle: RestructuredLeadBundle;
+  searchParams: MarketMapSearchParams;
+  batchSize?: number;
+  onProgress?: (progress: BatchPublishProgress) => void;
+}): Promise<{
+  ok: boolean;
+  sentAt: string;
+  totalBatches: number;
+  succeededCompanies: number;
+  failedCompanies: number;
+  totalContacts: number;
+  totalJobs: number;
+  batchErrors: string[];
+}> {
+  const { settings, bundle, searchParams, batchSize = 5, onProgress } = args;
+  const webhookUrl = normalizeWebhookUrl(settings.webhookUrl);
+  const sentAt = new Date().toISOString();
+
+  if (!webhookUrl) {
+    return {
+      ok: false,
+      sentAt,
+      totalBatches: 0,
+      succeededCompanies: 0,
+      failedCompanies: bundle.companies.length,
+      totalContacts: 0,
+      totalJobs: 0,
+      batchErrors: [
+        'Zoho CRM Webhook URL is not configured. Open API Settings to set a webhook endpoint.',
+      ],
+    };
+  }
+
+  const chunkSize = Math.max(1, batchSize);
+  const chunks: RestructuredCompanyRecord[][] = [];
+  for (let i = 0; i < bundle.companies.length; i += chunkSize) {
+    chunks.push(bundle.companies.slice(i, i + chunkSize));
+  }
+
+  let succeededCompanies = 0;
+  let failedCompanies = 0;
+  let totalContacts = 0;
+  let totalJobs = 0;
+  const batchErrors: string[] = [];
+
+  for (let b = 0; b < chunks.length; b += 1) {
+    const chunk = chunks[b];
+    const label = `Batch ${b + 1}/${chunks.length}: ${chunk
+      .map((c) => c.companyName)
+      .slice(0, 2)
+      .join(', ')}${chunk.length > 2 ? ` +${chunk.length - 2}` : ''}`;
+
+    onProgress?.({
+      active: true,
+      target: 'crm',
+      totalBatches: chunks.length,
+      completedBatches: b,
+      totalCompanies: bundle.companies.length,
+      processedCompanies: succeededCompanies + failedCompanies,
+      succeededCompanies,
+      failedCompanies,
+      currentBatchLabel: label,
+    });
+
+    const batchPayload = buildZohoCrmBatchPayloadFromRestructured({
+      companiesChunk: chunk,
+      batchIndex: b,
+      totalBatches: chunks.length,
+      searchParams,
+      settings,
+    });
+
+    const res = await dispatchZohoWebhook({
+      settings,
+      payload: batchPayload,
+    });
+
+    if (res.ok) {
+      succeededCompanies += chunk.length;
+      totalContacts += batchPayload.batch.contactCount;
+      totalJobs += batchPayload.batch.jobSpecCount;
+    } else {
+      failedCompanies += chunk.length;
+      batchErrors.push(`Batch ${b + 1}: ${res.error || 'CRM webhook error'}`);
+    }
+  }
+
+  onProgress?.({
+    active: false,
+    target: 'crm',
+    totalBatches: chunks.length,
+    completedBatches: chunks.length,
+    totalCompanies: bundle.companies.length,
+    processedCompanies: succeededCompanies + failedCompanies,
+    succeededCompanies,
+    failedCompanies,
+    currentBatchLabel: null,
+  });
+
+  return {
+    ok: failedCompanies === 0 && succeededCompanies > 0,
+    sentAt,
+    totalBatches: chunks.length,
+    succeededCompanies,
+    failedCompanies,
+    totalContacts,
+    totalJobs,
+    batchErrors,
+  };
 }

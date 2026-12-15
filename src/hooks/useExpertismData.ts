@@ -5,6 +5,7 @@ import { supabase } from '../lib/supabase';
 import {
   UkMarketBenchmark,
   UkBdLead,
+  DbContactRecord,
   Job,
   JobWithRelations,
   UkTalentGoldenRecord,
@@ -25,6 +26,7 @@ import {
   UserProfile,
 } from '../types/database';
 import { fireSuccessConfetti } from '../utils/confetti';
+import { normalizeJobDescription } from '../utils/jobDescriptionFormatter';
 
 export type ActivityCounterField =
   | 'new_candidates_mapped'
@@ -47,6 +49,8 @@ export interface SaveJobInput {
   client_budget_gbp: number;
   engagement_type: EngagementType | string;
   fee_percentage: number;
+  description_plain?: string | null;
+  apply_url?: string | null;
   status: JobStatus;
 }
 
@@ -139,6 +143,7 @@ export function useExpertismData(session: Session) {
   const [jobs, setJobs] = useState<JobWithRelations[]>([]);
   const [candidates, setCandidates] = useState<UkTalentGoldenRecord[]>([]);
   const [bdLeads, setBdLeads] = useState<UkBdLead[]>([]);
+  const [contacts, setContacts] = useState<DbContactRecord[]>([]);
   const [submissions, setSubmissions] = useState<JobSubmissionWithDetails[]>([]);
   const [activityLogs, setActivityLogs] = useState<DailyActivityLog[]>([]);
   const [telemetryLogs, setTelemetryLogs] = useState<ExpertismTelemetryLog[]>([]);
@@ -151,6 +156,7 @@ export function useExpertismData(session: Session) {
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [loadingCandidates, setLoadingCandidates] = useState(true);
   const [loadingBdLeads, setLoadingBdLeads] = useState(true);
+  const [loadingContacts, setLoadingContacts] = useState(true);
   const [loadingSubmissions, setLoadingSubmissions] = useState(true);
   const [loadingActivity, setLoadingActivity] = useState(true);
   const [loadingTelemetry, setLoadingTelemetry] = useState(true);
@@ -295,6 +301,30 @@ export function useExpertismData(session: Session) {
       setLoadingBdLeads(false);
     }
   }, [addToast]);
+
+  const fetchContacts = useCallback(async () => {
+    setLoadingContacts(true);
+    try {
+      const { data, error } = await supabase
+        .from('contacts')
+        .select('*')
+        .order('updated_at_utc', { ascending: false });
+
+      if (error) {
+        const msg = error.message || '';
+        if (/contacts.*does not exist|could not find/i.test(msg)) {
+          setContacts([]);
+          return;
+        }
+        throw error;
+      }
+      setContacts((data as DbContactRecord[]) || []);
+    } catch (err) {
+      console.error('[useExpertismData] Failed to load contacts:', err);
+    } finally {
+      setLoadingContacts(false);
+    }
+  }, []);
 
   // --------------------------------------------------------------------------
   // MODULE 4 QUERIES: job_submissions (joined with jobs + uk_talent_golden_records)
@@ -453,6 +483,7 @@ export function useExpertismData(session: Session) {
     fetchUserProfile();
     fetchJobs();
     fetchBdLeads();
+    fetchContacts();
     fetchSubmissions();
     fetchActivityLogs();
     fetchTelemetryLogs();
@@ -462,6 +493,7 @@ export function useExpertismData(session: Session) {
     fetchUserProfile,
     fetchJobs,
     fetchBdLeads,
+    fetchContacts,
     fetchSubmissions,
     fetchActivityLogs,
     fetchTelemetryLogs,
@@ -495,6 +527,13 @@ export function useExpertismData(session: Session) {
         () => {
           fetchBdLeads();
           fetchCandidates();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'contacts' },
+        () => {
+          fetchContacts();
         }
       )
       .on(
@@ -552,6 +591,7 @@ export function useExpertismData(session: Session) {
     fetchSubmissions,
     fetchTelemetryLogs,
     fetchBdLeads,
+    fetchContacts,
     fetchCandidates,
     fetchJobs,
     fetchBenchmarks,
@@ -617,14 +657,35 @@ export function useExpertismData(session: Session) {
           );
         }
 
-        const payload = {
+        const parentLead = input.client_id
+          ? bdLeads.find((l) => l.id === input.client_id) || null
+          : null;
+
+        const formattedDesc = normalizeJobDescription(input.description_plain || null, {
+          title: input.role_title,
+          companyName: parentLead?.company_name || undefined,
+          location: input.uk_city_or_region,
+          techStack: input.tech_stack,
+          seniority: input.seniority_level,
+        });
+
+        const safeApplyUrl =
+          typeof input.apply_url === 'string' && /^https?:\/\//i.test(input.apply_url.trim())
+            ? input.apply_url.trim()
+            : null;
+
+        const payload: Record<string, unknown> = {
           client_id: input.client_id || null,
+          company_id: parentLead?.company_id || null,
+          company_name: parentLead?.company_name || null,
           benchmark_id: input.benchmark_id || matchedBenchmark?.id || null,
           role_title: input.role_title,
           seniority_level: input.seniority_level,
           tech_stack: input.tech_stack,
           uk_city_or_region: input.uk_city_or_region,
           work_model: input.work_model,
+          employment_type:
+            input.engagement_type === 'PERM' ? 'Full-time' : 'Contract',
           onsite_days_per_week: input.onsite_days_per_week,
           client_budget_gbp: input.client_budget_gbp,
           engagement_type: input.engagement_type,
@@ -632,11 +693,36 @@ export function useExpertismData(session: Session) {
           status: input.status,
           feasibility_score_0_to_100: calibration.feasibility_score_0_to_100,
           friction_alerts: calibration.friction_alerts,
+          description_plain: formattedDesc.descriptionPlain || null,
+          description_summary: formattedDesc.descriptionSummary || null,
+          description_sections: formattedDesc.sections,
+          apply_url: safeApplyUrl,
         };
 
-        const { data, error } = input.id
+        let { data, error } = input.id
           ? await supabase.from('jobs').update(payload).eq('id', input.id).select().single()
           : await supabase.from('jobs').insert(payload).select().single();
+
+        // Fallback if migration 005/006 columns have not yet been applied
+        if (
+          error &&
+          /column .* does not exist|description_plain|company_id|employment_type|PGRST204/i.test(
+            error.message || ''
+          )
+        ) {
+          delete payload.company_id;
+          delete payload.employment_type;
+          if (/description_plain|company_name|apply_url/i.test(error.message || '')) {
+            delete payload.company_name;
+            delete payload.description_plain;
+            delete payload.description_summary;
+            delete payload.description_sections;
+            delete payload.apply_url;
+          }
+          ({ data, error } = input.id
+            ? await supabase.from('jobs').update(payload).eq('id', input.id).select().single()
+            : await supabase.from('jobs').insert(payload).select().single());
+        }
 
         if (error) throw error;
 
@@ -658,7 +744,7 @@ export function useExpertismData(session: Session) {
         return null;
       }
     },
-    [benchmarks, session.access_token, fetchJobs, addToast]
+    [benchmarks, bdLeads, session.access_token, fetchJobs, addToast]
   );
 
   // Module 1: Run Prompt 1 Market Intel Sync
@@ -1359,6 +1445,7 @@ export function useExpertismData(session: Session) {
     jobs,
     candidates,
     bdLeads,
+    contacts,
     submissions,
     activityLogs,
     todayActivityLog,
@@ -1376,6 +1463,7 @@ export function useExpertismData(session: Session) {
     loadingJobs,
     loadingCandidates,
     loadingBdLeads,
+    loadingContacts,
     loadingSubmissions,
     loadingActivity,
     loadingTelemetry,
@@ -1387,6 +1475,7 @@ export function useExpertismData(session: Session) {
     fetchJobs,
     fetchCandidates,
     fetchBdLeads,
+    fetchContacts,
     fetchSubmissions,
     fetchActivityLogs,
     fetchTelemetryLogs,

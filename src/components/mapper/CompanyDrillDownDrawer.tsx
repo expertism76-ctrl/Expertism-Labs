@@ -176,6 +176,8 @@ function buildBaselineIntel(
     }"`;
     return {
       id: `dm-base-${company.normalizedKey}-${idx + 1}`,
+      companyId: company.normalizedKey || company.id,
+      companyName: company.companyName.trim(),
       fullName: personOrRole,
       currentTitle: dm.roleTitle,
       roleType: mapLegacyRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
@@ -219,7 +221,7 @@ function buildBaselineIntel(
 
   return {
     companyKey: company.normalizedKey,
-    companyName: company.companyName,
+    companyName: company.companyName.trim(),
     provider: 'gemini_synthesis',
     providerLabel: 'Baseline Role Map (Ready for X-Ray Extraction)',
     executedAtUtc: new Date().toISOString(),
@@ -270,6 +272,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
   const [crmSendError, setCrmSendError] = useState<string | null>(null);
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
   const [showAllLeaders, setShowAllLeaders] = useState(false);
+  const [expandedLiveJobIdx, setExpandedLiveJobIdx] = useState<number | null>(null);
 
   const [showSerperSettings, setShowSerperSettings] = useState(false);
   const [serperKeyInput, setSerperKeyInput] = useState<string>(() => {
@@ -410,6 +413,16 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
           });
         }
 
+        const parentId = targetCompany.normalizedKey || targetCompany.id;
+        const parentName = targetCompany.companyName.trim();
+        json.companyKey = parentId;
+        json.companyName = parentName;
+        json.decisionMakers = (json.decisionMakers || []).map((rec) => ({
+          ...rec,
+          companyId: parentId,
+          companyName: parentName,
+        }));
+
         onSaveIntel(targetCompany.normalizedKey, json);
         setSelectedLeaderId(json.decisionMakers[0]?.id || null);
       } catch (err) {
@@ -514,7 +527,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         nextIntel.preferredChannel = cachedIntel.preferredChannel || 'Email';
         nextIntel.companyContactNumber =
           nextIntel.companyContactNumber || cachedIntel.companyContactNumber || null;
-        nextIntel.decisionMakers = nextIntel.decisionMakers.map((rec) => {
+        const mergedIncoming = nextIntel.decisionMakers.map((rec) => {
           const match = priorByName.get(rec.fullName.toLowerCase());
           if (!match) return rec;
           return {
@@ -525,8 +538,35 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
             inferredEmail: match.inferredEmail || rec.inferredEmail,
             contactNumber: match.contactNumber || rec.contactNumber || '',
             targetRoles: rec.targetRoles || match.targetRoles,
+            sourceUrl: rec.sourceUrl || match.sourceUrl,
           };
         });
+        const incomingNames = new Set(
+          mergedIncoming.map((d) => d.fullName.toLowerCase().trim())
+        );
+        const preservedExtras = cachedIntel.decisionMakers.filter(
+          (d) =>
+            !/^(target|hiring team|unidentified|unknown)\b/i.test(d.fullName.trim()) &&
+            !incomingNames.has(d.fullName.toLowerCase().trim())
+        );
+        nextIntel.decisionMakers = [...mergedIncoming, ...preservedExtras];
+      }
+
+      const parentId = company.normalizedKey || company.id;
+      const parentName = company.companyName.trim();
+      nextIntel.companyKey = parentId;
+      nextIntel.companyName = parentName;
+      nextIntel.decisionMakers = (nextIntel.decisionMakers || []).map((rec) => ({
+        ...rec,
+        companyId: parentId,
+        companyName: parentName,
+      }));
+      if (nextIntel.liveJobListings) {
+        nextIntel.liveJobListings = nextIntel.liveJobListings.map((jb) => ({
+          ...jb,
+          companyId: parentId,
+          companyName: parentName,
+        }));
       }
 
       onSaveIntel(company.normalizedKey, nextIntel);
@@ -674,9 +714,13 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
 
   const handleAddBlankLeader = () => {
     const newId = `dm-custom-${company.normalizedKey}-${Date.now()}`;
-    const xrayQuery = `site:linkedin.com/in "${company.companyName.replace(/"/g, '')}" "Engineering"`;
+    const parentId = company.normalizedKey || company.id;
+    const parentName = company.companyName.trim();
+    const xrayQuery = `site:linkedin.com/in "${parentName.replace(/"/g, '')}" "Engineering"`;
     const newRecord: ExtractedDecisionMakerRecord = {
       id: newId,
+      companyId: parentId,
+      companyName: parentName,
       fullName: '',
       currentTitle: '',
       roleType: 'Hiring Manager',
@@ -723,16 +767,20 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
       return;
     }
     const newId = `dm-ch-${company.normalizedKey}-${Date.now()}`;
+    const parentId = company.normalizedKey || company.id;
+    const parentName = company.companyName.trim();
     const cleanName = officer.name.trim();
-    const xrayQuery = `site:linkedin.com/in "${company.companyName.replace(/"/g, '')}" "${cleanName.replace(/"/g, '')}"`;
+    const xrayQuery = `site:linkedin.com/in "${parentName.replace(/"/g, '')}" "${cleanName.replace(/"/g, '')}"`;
     const chUrl = buildCompaniesHouseUrl(
-      company.companyName,
+      parentName,
       chLookup?.companyNumber || company.companyNumber,
       country
     );
 
     onAddDecisionMaker(company.normalizedKey, {
       id: newId,
+      companyId: parentId,
+      companyName: parentName,
       fullName: cleanName,
       currentTitle: `Statutory ${officer.role}`,
       roleType: 'Economic Buyer',
@@ -744,7 +792,7 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
         : 'Listed as active UK Companies House statutory officer.',
       inferredEmail: inferEmailFromPattern(cleanName, company.emailPattern, company.domain),
       contactNumber: companyMainPhone,
-      contactAngle: `Executive-level 360 BD approach leveraging ${company.companyName}'s active ${company.coreTechStack
+      contactAngle: `Executive-level 360 BD approach leveraging ${parentName}'s active ${company.coreTechStack
         .slice(0, 3)
         .join(', ')} hiring footprint.`,
       outreachStatus: company.isClientDnp ? 'Do Not Contact' : 'Not Contacted',
@@ -1515,43 +1563,125 @@ export const CompanyDrillDownDrawer: React.FC<CompanyDrillDownDrawerProps> = ({
                       </div>
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
                         {resolvedLiveJobs.slice(0, 6).map((job, jIdx) => {
-                          const cleanJobUrl = sanitizeExternalUrl(job.url);
+                          const cleanJobUrl = sanitizeExternalUrl(job.applyUrl || job.url);
+                          const isJobExpanded = expandedLiveJobIdx === jIdx;
+                          const hasJdDetail = Boolean(
+                            job.descriptionSummary ||
+                              job.descriptionPlain ||
+                              job.sections?.overview ||
+                              job.sections?.requirements?.length ||
+                              job.sections?.responsibilities?.length
+                          );
                           return (
                             <div
                               key={`${job.title}-${jIdx}`}
-                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-slate-50/40"
+                              className="px-3 py-2.5 bg-slate-50/40 space-y-1.5"
                             >
-                              <div className="min-w-0">
-                                <span className="font-semibold text-slate-900">{job.title}</span>
-                                <span className="text-slate-400 mx-1.5">·</span>
-                                <span className="text-slate-600">{job.location}</span>
-                                {job.salaryLabel && (
-                                  <>
-                                    <span className="text-slate-400 mx-1.5">·</span>
-                                    <span className="font-mono text-slate-700 tabular-nums">
-                                      {job.salaryLabel}
-                                    </span>
-                                  </>
-                                )}
-                                {job.postedAt && (
-                                  <>
-                                    <span className="text-slate-400 mx-1.5">·</span>
-                                    <span className="font-mono text-slate-500 tabular-nums">
-                                      {job.postedAt}
-                                    </span>
-                                  </>
-                                )}
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="font-semibold text-slate-900">{job.title}</span>
+                                  <span className="text-slate-400 mx-1.5">·</span>
+                                  <span className="text-slate-600">{job.location}</span>
+                                  {job.salaryLabel && (
+                                    <>
+                                      <span className="text-slate-400 mx-1.5">·</span>
+                                      <span className="font-mono text-slate-700 tabular-nums">
+                                        {job.salaryLabel}
+                                      </span>
+                                    </>
+                                  )}
+                                  {job.postedAt && (
+                                    <>
+                                      <span className="text-slate-400 mx-1.5">·</span>
+                                      <span className="font-mono text-slate-500 tabular-nums">
+                                        {job.postedAt}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  {hasJdDetail && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedLiveJobIdx((prev) => (prev === jIdx ? null : jIdx))
+                                      }
+                                      className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
+                                    >
+                                      {isJobExpanded ? 'Hide Spec' : 'View Spec'}
+                                    </button>
+                                  )}
+                                  {cleanJobUrl && (
+                                    <a
+                                      href={cleanJobUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-teal-800 hover:text-teal-900 font-semibold underline underline-offset-2 whitespace-nowrap shrink-0"
+                                    >
+                                      <span>View Posting</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                </div>
                               </div>
-                              {cleanJobUrl && (
-                                <a
-                                  href={cleanJobUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-teal-800 hover:text-teal-900 font-semibold underline underline-offset-2 whitespace-nowrap shrink-0"
-                                >
-                                  <span>View Posting</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
+
+                              {job.descriptionSummary && (
+                                <p className="text-[11px] text-slate-600 leading-relaxed line-clamp-2">
+                                  {job.descriptionSummary}
+                                </p>
+                              )}
+
+                              {isJobExpanded && (
+                                <div className="pt-1.5 border-t border-slate-200/70 space-y-2 text-[11px] text-slate-700">
+                                  {job.sections?.overview ? (
+                                    <p className="leading-relaxed whitespace-pre-line">
+                                      {job.sections.overview}
+                                    </p>
+                                  ) : job.descriptionPlain ? (
+                                    <p className="leading-relaxed whitespace-pre-line">
+                                      {job.descriptionPlain}
+                                    </p>
+                                  ) : null}
+
+                                  {job.sections?.responsibilities &&
+                                    job.sections.responsibilities.length > 0 && (
+                                      <div>
+                                        <div className="font-semibold text-slate-800">
+                                          Responsibilities
+                                        </div>
+                                        <ul className="list-disc pl-4 space-y-0.5 mt-0.5 text-slate-600">
+                                          {job.sections.responsibilities.map((item, idx) => (
+                                            <li key={idx}>{item}</li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    )}
+
+                                  {job.sections?.requirements &&
+                                    job.sections.requirements.length > 0 && (
+                                      <div>
+                                        <div className="font-semibold text-slate-800">
+                                          Requirements
+                                        </div>
+                                        <ul className="list-disc pl-4 space-y-0.5 mt-0.5 text-slate-600">
+                                          {job.sections.requirements.map((item, idx) => (
+                                            <li key={idx}>{item}</li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    )}
+
+                                  {job.sections?.benefits && job.sections.benefits.length > 0 && (
+                                    <div>
+                                      <div className="font-semibold text-slate-800">Benefits</div>
+                                      <ul className="list-disc pl-4 space-y-0.5 mt-0.5 text-slate-600">
+                                        {job.sections.benefits.map((item, idx) => (
+                                          <li key={idx}>{item}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                </div>
                               )}
                             </div>
                           );

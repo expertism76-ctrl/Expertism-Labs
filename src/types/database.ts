@@ -1,3 +1,5 @@
+import type { JobDescriptionSections } from '../utils/jobDescriptionFormatter';
+
 export const UK_REGIONAL_CLUSTERS = [
   'Greater London',
   'Manchester / North West',
@@ -109,21 +111,59 @@ export interface UkBdLead {
   updated_at_utc: string;
 }
 
+export interface DbContactRecord {
+  id: string;
+  contact_id: string;
+  company_uuid: string | null;
+  company_id: string;
+  company_name: string;
+  company_domain: string | null;
+  full_name: string;
+  job_title: string | null;
+  role_type: string | null;
+  seniority: string | null;
+  department: string | null;
+  target_roles: string | null;
+  email: string | null;
+  phone: string | null;
+  linkedin_url: string | null;
+  location: string | null;
+  outreach_status: string | null;
+  notes: string | null;
+  is_fallback_contact: boolean;
+  confidence_score: number | null;
+  source_url: string | null;
+  updated_at_utc: string;
+}
+
 export interface Job {
   id: string;
+  external_job_id?: string | null;
   client_id: string | null;
+  company_id?: string | null;
   benchmark_id: string | null;
+  contact_id?: string | null;
+  company_name?: string | null;
+  contact_name?: string | null;
   role_title: string;
+  department?: string | null;
   seniority_level: string;
   tech_stack: string[];
   uk_city_or_region: string;
   work_model: string;
+  employment_type?: string | null;
   onsite_days_per_week: number;
   client_budget_gbp: number;
+  salary_label?: string | null;
+  currency?: string | null;
   engagement_type: string;
   fee_percentage: number;
   feasibility_score_0_to_100: number | null;
   friction_alerts: string[];
+  description_plain?: string | null;
+  description_summary?: string | null;
+  description_sections?: JobDescriptionSections | null;
+  apply_url?: string | null;
   status: JobStatus;
   opened_at_utc: string;
   first_3_cvs_submitted_at_utc: string | null;

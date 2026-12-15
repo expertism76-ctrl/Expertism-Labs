@@ -2,7 +2,7 @@ import React from 'react';
 import { Download, Loader2, Settings, SlidersHorizontal, UploadCloud } from 'lucide-react';
 import { MarketCountry } from '../../types/marketMap';
 
-export type MapperTab = 'mapper' | 'saved' | 'sources';
+export type MapperTab = 'mapper' | 'contacts' | 'saved' | 'sources';
 
 interface TopBarProps {
   activeTab: MapperTab;
@@ -10,6 +10,7 @@ interface TopBarProps {
   country: MarketCountry;
   onSwitchCountry: (country: MarketCountry) => void;
   savedCount: number;
+  contactsCount?: number;
   hasActiveCompanies: boolean;
   isCrmConfigured: boolean;
   isAtsConfigured: boolean;
@@ -26,6 +27,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   country,
   onSwitchCountry,
   savedCount,
+  contactsCount = 0,
   hasActiveCompanies,
   isCrmConfigured,
   isAtsConfigured,
@@ -59,6 +61,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             }`}
           >
             Market Mapper
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('contacts')}
+            className={`py-2 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer tabular-nums ${
+              activeTab === 'contacts'
+                ? 'border-teal-700 text-slate-900 font-semibold'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Contacts Database{contactsCount > 0 ? ` (${contactsCount})` : ''}
           </button>
           <button
             type="button"

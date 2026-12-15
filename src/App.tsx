@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Toaster } from 'sonner';
 import { TopBar, MapperTab } from './components/mapper/TopBar';
 import { ApiSettingsModal } from './components/mapper/ApiSettingsModal';
@@ -7,11 +7,13 @@ import { MarketPresetsBar } from './components/mapper/MarketPresetsBar';
 import { SearchParameterBar } from './components/mapper/SearchParameterBar';
 import { BooleanExpansionPanel } from './components/mapper/BooleanExpansionPanel';
 import { MarketResultsWorkspace } from './components/mapper/MarketResultsWorkspace';
+import { ContactsDatabaseView } from './components/mapper/ContactsDatabaseView';
 import { CompanyDrillDownDrawer } from './components/mapper/CompanyDrillDownDrawer';
 import { SavedMapsView } from './components/mapper/SavedMapsView';
 import { DataSourcesView } from './components/mapper/DataSourcesView';
 import { useMarketMapper } from './hooks/useMarketMapper';
-import { MarketMapCompany } from './types/marketMap';
+import { MarketMapCompany, RestructuredLeadBundle } from './types/marketMap';
+import { restructureCompaniesForAts } from './utils/atsLeadRestructurer';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<MapperTab>('mapper');
@@ -21,10 +23,14 @@ export default function App() {
     isOpen: boolean;
     scopedCompanies: MarketMapCompany[] | null;
     scopedLabel: string | null;
+    initialBundle: RestructuredLeadBundle | null;
+    initialNotice: string | null;
   }>({
     isOpen: false,
     scopedCompanies: null,
     scopedLabel: null,
+    initialBundle: null,
+    initialNotice: null,
   });
 
   const {
@@ -59,6 +65,8 @@ export default function App() {
     updateDecisionMakerField,
     addDecisionMakerRecord,
     updateCompanyRecord,
+    applyEnrichmentBatch,
+    enrichTargetCompanies,
     presets,
     activePresetId,
     deletedBuiltinCount,
@@ -90,6 +98,9 @@ export default function App() {
     buildAtsPayloadForCompanies,
     sendToAtsWindow,
     publishMapToAts,
+    publishBatchedToAts,
+    publishBatchedToCrm,
+    exportCompaniesToAts,
   } = useMarketMapper();
 
   const country = params.country || 'UK';
@@ -98,25 +109,43 @@ export default function App() {
 
   const openAtsModal = (
     scopedCompanies?: MarketMapCompany[],
-    scopedLabel?: string
+    scopedLabel?: string,
+    initialBundle?: RestructuredLeadBundle | null,
+    initialNotice?: string | null
   ) => {
     setAtsModalState({
       isOpen: true,
       scopedCompanies: scopedCompanies && scopedCompanies.length > 0 ? scopedCompanies : null,
       scopedLabel: scopedLabel || null,
+      initialBundle: initialBundle || null,
+      initialNotice: initialNotice || null,
     });
   };
 
-  const handleExportToAts = (
+  const handleExportToAts = async (
     targetCompanies: MarketMapCompany[],
     scopedLabel?: string
   ) => {
-    openAtsModal(targetCompanies, scopedLabel);
+    const res = await exportCompaniesToAts(targetCompanies, scopedLabel);
+    if (res.needsModal) {
+      openAtsModal(targetCompanies, scopedLabel, res.bundle || null, res.notice || null);
+    }
   };
 
   const selectedCompany: MarketMapCompany | null = selectedCompanyKey
     ? activeCompanies.find((c) => c.normalizedKey === selectedCompanyKey) || null
     : null;
+
+  const contactsCount = useMemo(
+    () =>
+      restructureCompaniesForAts({
+        activeMap,
+        companies: activeCompanies,
+        decisionMakerIntelByCompany,
+        searchParams: activeMap?.params || params,
+      }).summary.contactCount,
+    [activeMap, activeCompanies, decisionMakerIntelByCompany, params]
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans antialiased">
@@ -126,6 +155,7 @@ export default function App() {
         country={country}
         onSwitchCountry={switchCountry}
         savedCount={savedMaps.length}
+        contactsCount={contactsCount}
         hasActiveCompanies={activeCompanies.length > 0}
         isCrmConfigured={isCrmConfigured}
         isAtsConfigured={isAtsConfigured}
@@ -133,7 +163,7 @@ export default function App() {
         onOpenApiSettings={() => setIsApiSettingsOpen(true)}
         onOpenAtsModal={() => openAtsModal()}
         onExportToAts={() =>
-          handleExportToAts(activeCompanies, `Full Map (${activeCompanies.length})`)
+          void handleExportToAts(activeCompanies, `Full Map (${activeCompanies.length})`)
         }
         onExportCsv={exportActiveCsv}
       />
@@ -212,10 +242,28 @@ export default function App() {
               onOpenApiSettings={() => setIsApiSettingsOpen(true)}
               isAtsConfigured={isAtsConfigured}
               isExportingToAts={isExportingToAts}
-              onExportToAts={(targets, label) => handleExportToAts(targets, label)}
+              onExportToAts={(targets, label) => void handleExportToAts(targets, label)}
               onOpenAtsModal={(targets, label) => openAtsModal(targets, label)}
             />
           </>
+        )}
+
+        {activeTab === 'contacts' && (
+          <ContactsDatabaseView
+            country={country}
+            activeMap={activeMap}
+            companies={activeCompanies}
+            searchParams={activeMap?.params || params}
+            expandedTitles={activeExpandedTitles}
+            decisionMakerIntelByCompany={decisionMakerIntelByCompany}
+            isSyncingSupabase={isSyncingSupabase}
+            onSelectCompany={(companyKey) => setSelectedCompanyKey(companyKey)}
+            onUpdateDecisionMaker={updateDecisionMakerField}
+            onEnrichTargetCompanies={enrichTargetCompanies}
+            onSyncSupabase={() => syncActiveMapToSupabase({ silent: false })}
+            onOpenAtsModal={(targets, label) => openAtsModal(targets, label)}
+            onNavigateToMapper={() => setActiveTab('mapper')}
+          />
         )}
 
         {activeTab === 'saved' && (
@@ -283,7 +331,7 @@ export default function App() {
         }
         isExportingToAts={isExportingToAts}
         onExportCompanyToAts={(company) =>
-          handleExportToAts([company], company.companyName)
+          void handleExportToAts([company], company.companyName)
         }
         cachedOutreach={
           selectedCompany ? outreachByCompany[selectedCompany.normalizedKey] || null : null
@@ -308,12 +356,23 @@ export default function App() {
           }))
         }
         mapName={activeMap?.name || 'Active Talent Market Map'}
+        activeMap={activeMap}
+        searchParams={activeMap?.params || params}
+        expandedTitles={activeExpandedTitles}
         allCompanies={activeCompanies}
         scopedCompanies={atsModalState.scopedCompanies}
         scopedLabel={atsModalState.scopedLabel}
+        initialBundle={atsModalState.initialBundle}
+        initialNotice={atsModalState.initialNotice}
+        decisionMakerIntelByCompany={decisionMakerIntelByCompany}
+        outreachByCompany={outreachByCompany}
         atsSettings={atsSettings}
+        crmSettings={crmSettings}
         lastAtsExport={lastAtsExport}
         isExporting={isExportingToAts}
+        onSaveIntel={saveCompanyDmIntel}
+        onUpdateCompany={updateCompanyRecord}
+        onBatchEnrichComplete={applyEnrichmentBatch}
         onSaveSettings={updateAtsSettings}
         onClearSettings={resetAtsSettings}
         onBuildEnvelope={buildTransferEnvelopeForCompanies}
@@ -323,7 +382,14 @@ export default function App() {
           publishMapToAts(targets, {
             overrideSettings: opts.overrideSettings,
             excludeClientDnp: opts.excludeClientDnp,
+            restructuredBundle: opts.restructuredBundle,
           })
+        }
+        onPublishBatchedToAts={publishBatchedToAts}
+        onPublishBatchedToCrm={publishBatchedToCrm}
+        isSyncingSupabase={isSyncingSupabase}
+        onSyncSupabase={(bundleOverride) =>
+          syncActiveMapToSupabase({ bundleOverride, silent: true })
         }
       />
 

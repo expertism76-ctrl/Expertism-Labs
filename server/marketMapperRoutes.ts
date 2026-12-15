@@ -1,5 +1,21 @@
 import { Express } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  normalizeJobDescription,
+  type JobDescriptionSections,
+} from '../src/utils/jobDescriptionFormatter';
+
+export interface SweepJobListingPayload {
+  title: string;
+  location: string;
+  postedAt: string | null;
+  salaryLabel: string | null;
+  url: string;
+  applyUrl?: string | null;
+  descriptionPlain?: string | null;
+  descriptionSummary?: string | null;
+  sections?: JobDescriptionSections;
+}
 
 export interface SweepCompanyPayload {
   id: string;
@@ -36,6 +52,7 @@ export interface SweepCompanyPayload {
   }>;
   sources: string[];
   sampleJobUrls?: string[];
+  liveJobListings?: SweepJobListingPayload[];
 }
 
 export interface RoleCriterionPayload {
@@ -61,12 +78,13 @@ function getGemini(): GoogleGenAI | null {
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
-    ),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function isRetryableGeminiError(err: unknown): boolean {
@@ -86,13 +104,15 @@ async function callGeminiWithFallback(args: {
   contents: string;
   systemInstruction: string;
   responseSchema: Record<string, unknown>;
-  maxOutputTokens: number;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
 }): Promise<string | undefined> {
-  const baseConfig = {
+  const primaryTimeoutMs = args.timeoutMs ?? 35000;
+  const fallbackTimeoutMs = Math.max(25000, primaryTimeoutMs - 5000);
+  const baseConfig: Record<string, unknown> = {
     systemInstruction: args.systemInstruction,
     responseMimeType: 'application/json',
     responseSchema: args.responseSchema,
-    maxOutputTokens: args.maxOutputTokens,
   };
 
   try {
@@ -105,28 +125,27 @@ async function callGeminiWithFallback(args: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       }),
-      18000,
+      primaryTimeoutMs,
       'gemini-4-hydrogen'
     );
     return res.text;
   } catch (err1) {
     if (!isRetryableGeminiError(err1)) throw err1;
 
-    await new Promise((r) => setTimeout(r, 400));
-    try {
-      const resFallback = await withTimeout(
-        args.ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: args.contents,
-          config: baseConfig,
-        }),
-        18000,
-        'gemini-3.1-flash-lite'
-      );
-      return resFallback.text;
-    } catch (err2) {
-      throw err2;
-    }
+    await new Promise((r) => setTimeout(r, 350));
+    const resFallback = await withTimeout(
+      args.ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: args.contents,
+        config: {
+          ...baseConfig,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      }),
+      fallbackTimeoutMs,
+      'gemini-3.5-flash-lite'
+    );
+    return resFallback.text;
   }
 }
 
@@ -204,6 +223,261 @@ function sanitizeDecisionMakerType(
 function normalizeEmailPattern(pattern: string | undefined, domain: string): string {
   if (pattern && pattern.includes('@')) return pattern.trim().toLowerCase();
   return `{first}.{last}@${domain}`;
+}
+
+function isCorporateOfficerName(rawName: string): boolean {
+  const upper = rawName.toUpperCase();
+  return /\b(LIMITED|LTD|PLC|LLP|INC|CORP|CORPORATION|NOMINEES|SECRETARIES|TRUSTEES|REGISTRARS|HOLDINGS|SERVICES|MANAGEMENT)\b/.test(
+    upper
+  );
+}
+
+function formatOfficerName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  const toTitleCase = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  if (!trimmed.includes(',')) {
+    return trimmed === trimmed.toUpperCase() ? toTitleCase(trimmed) : trimmed;
+  }
+  const [lastPart, firstPart] = trimmed.split(',').map((s) => s.trim());
+  if (!firstPart) return trimmed === trimmed.toUpperCase() ? toTitleCase(trimmed) : trimmed;
+  return `${toTitleCase(firstPart)} ${toTitleCase(lastPart)}`.replace(/\s+/g, ' ').trim();
+}
+
+function isPublicWebsiteDomainSafe(rawDomain: string | undefined | null): string {
+  const clean = (rawDomain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .split('/')[0]
+    .split('?')[0]
+    .split(':')[0]
+    .trim();
+  if (!clean || !clean.includes('.') || clean.includes(' ')) return '';
+  if (
+    clean === 'localhost' ||
+    clean === '0.0.0.0' ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.startsWith('127.') ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    clean.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean) ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(clean)
+  ) {
+    return '';
+  }
+  if (
+    /(?:companieshouse\.uk|company-information\.service\.gov\.uk|linkedin\.com|adzuna\.|indeed\.|glassdoor\.|example\.com)/i.test(
+      clean
+    )
+  ) {
+    return '';
+  }
+  return clean;
+}
+
+interface WebsiteContactsResult {
+  emails: string[];
+  phones: string[];
+  linkedInUrls: string[];
+  inferredEmailPattern: string | null;
+  leadershipSnippets: string;
+  visitedUrls: string[];
+}
+
+async function scrapeCompanyWebsiteContacts(
+  rawDomain: string | undefined | null
+): Promise<WebsiteContactsResult> {
+  const empty: WebsiteContactsResult = {
+    emails: [],
+    phones: [],
+    linkedInUrls: [],
+    inferredEmailPattern: null,
+    leadershipSnippets: '',
+    visitedUrls: [],
+  };
+  const domain = isPublicWebsiteDomainSafe(rawDomain);
+  if (!domain) return empty;
+
+  const emails = new Set<string>();
+  const phones = new Set<string>();
+  const linkedInUrls = new Set<string>();
+  const snippetChunks: string[] = [];
+  const visitedUrls: string[] = [];
+
+  const candidatePaths = ['', '/contact', '/about', '/team', '/leadership'];
+
+  const extractFromHtml = (html: string, pageUrl: string) => {
+    const cleanHtml = html.slice(0, 140000);
+
+    // 1. Extract mailto: and visible email addresses
+    const emailMatches = cleanHtml.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+    for (const rawEm of emailMatches) {
+      const em = rawEm.toLowerCase().trim();
+      if (
+        em.length > 65 ||
+        /\.(png|jpg|jpeg|gif|svg|webp|css|js|woff|woff2)$/i.test(em) ||
+        /(?:noreply|no-reply|donotreply|privacy|gdpr|cookies|sentry|wixpress|example\.com|schema\.org)/i.test(
+          em
+        )
+      ) {
+        continue;
+      }
+      if (em.endsWith(`@${domain}`) || em.endsWith(`.${domain}`) || /^(?:hello|info|contact|enquiries|careers|jobs|talent|hr|recruitment|press|sales)@/.test(em)) {
+        emails.add(em);
+      }
+    }
+
+    // 2. Extract LinkedIn profile links
+    const liMatches =
+      cleanHtml.match(/https?:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[a-zA-Z0-9_%-]{3,80}/gi) ||
+      [];
+    for (const li of liMatches) {
+      linkedInUrls.add(li.replace(/\/+$/, ''));
+    }
+
+    // 3. Extract UK & South Africa phone numbers (both tel: links and visible text)
+    const strippedText = cleanHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const telMatches =
+      strippedText.match(
+        /(?:\+44\s?(?:\(0\)\s?)?|0(?:20|1\d{2,3}|3\d{2}|800|808|7\d{3})|\+27\s?(?:\(0\)\s?)?|0(?:10|11|12|21|31|41|8\d))(?:[\s-]?\d){6,10}/g
+      ) || [];
+    for (const p of telMatches) {
+      const digits = p.replace(/\D/g, '');
+      if (digits.length >= 9 && digits.length <= 14) {
+        phones.add(p.replace(/\s+/g, ' ').trim());
+      }
+    }
+
+    // 4. Extract leadership / team / contact snippets
+    const lines = strippedText
+      .split(/(?<=[.!?])\s+|\s*\|\s*|\s{3,}/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 16 && s.length <= 280);
+
+    const interesting = lines.filter((s) =>
+      /\b(cto|chief|vp|vice president|director|head of|founder|co-founder|ceo|managing|engineering|talent|people|recruit|contact|london|manchester|johannesburg|cape town)\b/i.test(
+        s
+      )
+    );
+    if (interesting.length > 0) {
+      snippetChunks.push(`[${pageUrl}] ${interesting.slice(0, 8).join(' · ')}`);
+    }
+  };
+
+  // Probe root first, then up to 2 high-signal contact/leadership paths in parallel
+  const probeUrl = async (pathSuffix: string) => {
+    const url = `https://${domain}${pathSuffix}`;
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; ExpertismBot/1.0)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(3200),
+      });
+      if (!resp.ok) return;
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('text/html') && !contentType.includes('text/plain')) return;
+      const html = await resp.text();
+      if (html) {
+        visitedUrls.push(resp.url || url);
+        extractFromHtml(html, resp.url || url);
+      }
+    } catch {
+      // Non-blocking best-effort website lookup
+    }
+  };
+
+  await Promise.allSettled(candidatePaths.slice(0, 3).map((p) => probeUrl(p)));
+  if (emails.size === 0 && linkedInUrls.size === 0) {
+    await Promise.allSettled(candidatePaths.slice(3).map((p) => probeUrl(p)));
+  }
+
+  const emailList = Array.from(emails);
+  const genericPrefixes = new Set([
+    'info', 'hello', 'contact', 'enquiries', 'support', 'careers', 'jobs', 'talent',
+    'hr', 'recruitment', 'press', 'media', 'sales', 'admin', 'office', 'team',
+  ]);
+  const personalCorpEmail = emailList.find((em) => {
+    const local = em.split('@')[0] || '';
+    return em.endsWith(`@${domain}`) && !genericPrefixes.has(local) && /^[a-z0-9._-]+$/.test(local);
+  });
+
+  let inferredEmailPattern: string | null = null;
+  if (personalCorpEmail) {
+    const local = personalCorpEmail.split('@')[0] || '';
+    if (/^[a-z]+\.[a-z]+$/.test(local)) {
+      inferredEmailPattern = `{first}.{last}@${domain}`;
+    } else if (/^[a-z]_[a-z]+$/.test(local)) {
+      inferredEmailPattern = `{first}_{last}@${domain}`;
+    } else if (/^[a-z]{2,14}$/.test(local)) {
+      inferredEmailPattern = `{first}@${domain}`;
+    }
+  }
+
+  return {
+    emails: emailList.slice(0, 10),
+    phones: Array.from(phones).slice(0, 5),
+    linkedInUrls: Array.from(linkedInUrls).slice(0, 12),
+    inferredEmailPattern,
+    leadershipSnippets: snippetChunks.join('\n').slice(0, 1800),
+    visitedUrls: visitedUrls.slice(0, 5),
+  };
+}
+
+function matchPublicEmailForPerson(fullName: string, discoveredEmails: string[]): string {
+  if (!fullName || discoveredEmails.length === 0) return '';
+  const tokens = fullName
+    .toLowerCase()
+    .replace(/[^a-z\s'-]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return '';
+  const first = tokens[0];
+  const last = tokens.length > 1 ? tokens[tokens.length - 1] : '';
+  for (const em of discoveredEmails) {
+    const local = (em.split('@')[0] || '').toLowerCase();
+    if (!local) continue;
+    if (last && local.includes(first) && local.includes(last)) return em;
+    if (last && local === `${first.charAt(0)}${last}`) return em;
+    if (last && local === `${first.charAt(0)}.${last}`) return em;
+    if (tokens.length === 1 && local === first) return em;
+  }
+  return '';
+}
+
+function matchLinkedInUrlForPerson(fullName: string, linkedInUrls: string[]): string | null {
+  if (!fullName || linkedInUrls.length === 0) return null;
+  const tokens = fullName
+    .toLowerCase()
+    .replace(/[^a-z\s-]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return null;
+  const first = tokens[0];
+  const last = tokens.length > 1 ? tokens[tokens.length - 1] : '';
+  for (const url of linkedInUrls) {
+    const slug = url.toLowerCase().split('/in/')[1] || '';
+    if (last && slug.includes(first) && slug.includes(last)) return url;
+  }
+  return null;
 }
 
 function safeParseJson<T>(text: string | undefined, fallback: T): T {
@@ -800,6 +1074,8 @@ async function fetchAdzunaCompanies(args: {
       oldestMs: number;
       locations: Set<string>;
       urls: Set<string>;
+      listings: SweepJobListingPayload[];
+      listingKeys: Set<string>;
       count: number;
     }
   >();
@@ -815,6 +1091,7 @@ async function fetchAdzunaCompanies(args: {
 
   let rawJobs = 0;
   let warning: string | undefined;
+  const currencySym = isZa ? 'R' : '£';
 
   for (const r of pageResults) {
     if (r.status === 'rejected') {
@@ -856,24 +1133,75 @@ async function fetchAdzunaCompanies(args: {
         oldestMs: Date.now(),
         locations: new Set<string>(),
         urls: new Set<string>(),
+        listings: [],
+        listingKeys: new Set<string>(),
         count: 0,
       };
 
       entry.count += 1;
-      if (job.title) entry.titles.add(job.title.trim());
+      const cleanJobTitle = (job.title || '').trim();
+      if (cleanJobTitle) entry.titles.add(cleanJobTitle);
+      const matchedForThisJob: string[] = [];
       for (const kw of matchKeywordRegexes) {
         if (kw.rx.test(jobText)) {
           entry.matchedSkills.add(kw.term);
+          matchedForThisJob.push(kw.term);
         }
       }
-      if (typeof job.salary_min === 'number' && job.salary_min > 0) entry.salaries.push(job.salary_min);
-      if (typeof job.salary_max === 'number' && job.salary_max > 0) entry.salaries.push(job.salary_max);
+      const sMin =
+        typeof job.salary_min === 'number' && job.salary_min > 0 ? Math.round(job.salary_min) : null;
+      const sMax =
+        typeof job.salary_max === 'number' && job.salary_max > 0 ? Math.round(job.salary_max) : null;
+      if (sMin) entry.salaries.push(sMin);
+      if (sMax) entry.salaries.push(sMax);
       if (job.created) {
         const ms = new Date(job.created).getTime();
         if (!Number.isNaN(ms) && ms < entry.oldestMs) entry.oldestMs = ms;
       }
+      const jobLocation = (job.location?.display_name || whereParam).trim();
       if (job.location?.display_name) entry.locations.add(job.location.display_name);
-      if (job.redirect_url && entry.urls.size < 3) entry.urls.add(job.redirect_url);
+      const safeJobUrl =
+        typeof job.redirect_url === 'string' && /^https?:\/\//i.test(job.redirect_url.trim())
+          ? job.redirect_url.trim()
+          : '';
+      if (safeJobUrl && entry.urls.size < 6) entry.urls.add(safeJobUrl);
+
+      if (cleanJobTitle && entry.listings.length < 10) {
+        const lKey = `${cleanJobTitle.toLowerCase()}::${jobLocation.toLowerCase()}`;
+        if (!entry.listingKeys.has(lKey)) {
+          entry.listingKeys.add(lKey);
+          const salaryLabel =
+            sMin && sMax
+              ? sMin === sMax
+                ? `${currencySym}${sMin.toLocaleString()}`
+                : `${currencySym}${sMin.toLocaleString()}–${currencySym}${sMax.toLocaleString()}`
+              : sMin
+              ? `${currencySym}${sMin.toLocaleString()}+`
+              : sMax
+              ? `Up to ${currencySym}${sMax.toLocaleString()}`
+              : null;
+
+          const formattedDesc = normalizeJobDescription(job.description, {
+            title: cleanJobTitle,
+            companyName: rawName,
+            location: jobLocation,
+            salaryRange: salaryLabel,
+            techStack: matchedForThisJob.length > 0 ? matchedForThisJob : args.skills,
+          });
+
+          entry.listings.push({
+            title: cleanJobTitle,
+            location: jobLocation,
+            postedAt: job.created ? job.created.slice(0, 10) : null,
+            salaryLabel,
+            url: safeJobUrl,
+            applyUrl: safeJobUrl || null,
+            descriptionPlain: formattedDesc.descriptionPlain,
+            descriptionSummary: formattedDesc.descriptionSummary,
+            sections: formattedDesc.sections,
+          });
+        }
+      }
 
       grouped.set(key, entry);
     }
@@ -924,6 +1252,7 @@ async function fetchAdzunaCompanies(args: {
       decisionMakers: defaultDecisionMakers(),
       sources: [isZa ? 'ADZUNA_ZA_LIVE' : 'ADZUNA_UK_LIVE'],
       sampleJobUrls: Array.from(g.urls),
+      liveJobListings: g.listings,
     });
   }
 
@@ -1790,12 +2119,12 @@ export function registerMarketMapperRoutes(app: Express) {
         ? ' "South Africa"'
         : ' "UK"';
 
+      const companyTechStack = Array.isArray(company.coreTechStack) ? company.coreTechStack : [];
+      const companyDms = Array.isArray(company.decisionMakers) ? company.decisionMakers : [];
       const stackTerms = (
-        company.coreTechStack && company.coreTechStack.length > 0
-          ? company.coreTechStack
-          : skills
+        companyTechStack.length > 0 ? companyTechStack : skills
       )
-        .map((s) => s.replace(/"/g, '').trim())
+        .map((s) => String(s || '').replace(/"/g, '').trim())
         .filter(Boolean)
         .slice(0, 2);
       const stackClause =
@@ -1957,9 +2286,15 @@ Only include individuals, emails, and phone numbers actually supported by search
             contents: searchPrompt,
             config: {
               tools: [{ googleSearch: {} }],
+              thinkingConfig: {
+                thinkingLevel:
+                  modelName === 'gemini-3.5-flash-lite'
+                    ? ThinkingLevel.MINIMAL
+                    : ThinkingLevel.LOW,
+              },
             },
           }),
-          18000,
+          28000,
           `xray-${modelName}`
         );
 
@@ -1971,7 +2306,7 @@ Only include individuals, emails, and phone numbers actually supported by search
           } catch (err1) {
             if (!isRetryableGeminiError(err1)) throw err1;
             await new Promise((r) => setTimeout(r, 400));
-            groundRes = await runSearchGrounding('gemini-3.1-flash-lite');
+            groundRes = await runSearchGrounding('gemini-3.5-flash-lite');
           }
 
           groundingNotes = groundRes.text || '';
@@ -2040,13 +2375,15 @@ Only include individuals, emails, and phone numbers actually supported by search
         };
 
         try {
-          const contactQuery = `"${cleanCompany}" (${company.domain ? `site:${company.domain} OR ` : ''}"contact" OR "phone" OR "tel" OR "+44" OR "+27")`;
-          const [leadHits, contactHits] = await Promise.allSettled([
+          const safeDom = isPublicWebsiteDomainSafe(company.domain);
+          const contactQuery = `"${cleanCompany}" (${safeDom ? `site:${safeDom} OR ` : ''}"leadership" OR "team" OR "founders" OR "contact" OR "phone" OR "tel" OR "+44" OR "+27")`;
+          const [leadHits, secondaryHits, contactHits] = await Promise.allSettled([
             runSerper(primaryXrayQuery, 8),
-            runSerper(contactQuery, 4),
+            runSerper(secondaryXrayQuery, 6),
+            runSerper(contactQuery, 6),
           ]);
           const seenLinks = new Set<string>();
-          for (const settled of [leadHits, contactHits]) {
+          for (const settled of [leadHits, secondaryHits, contactHits]) {
             if (settled.status !== 'fulfilled') continue;
             for (const item of settled.value) {
               const link = sanitizeHttpUrl(item.link);
@@ -2092,7 +2429,7 @@ Only include individuals, emails, and phone numbers actually supported by search
           const offRes = await fetch(
             `https://api.company-information.service.gov.uk/company/${encodeURIComponent(
               chCompanyNumber
-            )}/officers?items_per_page=8`,
+            )}/officers?items_per_page=10`,
             {
               headers: { Authorization: `Basic ${authHeader}` },
               signal: AbortSignal.timeout(5500),
@@ -2103,9 +2440,9 @@ Only include individuals, emails, and phone numbers actually supported by search
               items?: Array<{ name?: string; officer_role?: string; appointed_on?: string; resigned_on?: string }>;
             };
             for (const o of offJson.items || []) {
-              if (!o.resigned_on && o.name) {
+              if (!o.resigned_on && o.name && !isCorporateOfficerName(o.name)) {
                 chOfficers.push({
-                  name: o.name.trim(),
+                  name: formatOfficerName(o.name),
                   role: (o.officer_role || 'director').replace(/-/g, ' '),
                   appointedOn: o.appointed_on || null,
                 });
@@ -2117,7 +2454,23 @@ Only include individuals, emails, and phone numbers actually supported by search
         }
       })();
 
-      await Promise.all([groundingPromise, serperPromise, chPromise]);
+      const websitePromise = scrapeCompanyWebsiteContacts(company.domain || fallbackDomainFromSource);
+
+      const [, , , websiteContacts] = await Promise.all([
+        groundingPromise,
+        serperPromise,
+        chPromise,
+        websitePromise,
+      ]);
+      for (const siteUrl of websiteContacts.visitedUrls) {
+        if (!groundingSources.some((g) => g.uri === siteUrl)) {
+          groundingSources.push({
+            uri: siteUrl,
+            title: `${cleanCompany} Official Website`,
+            channel: 'gemini_grounding',
+          });
+        }
+      }
 
       // Merge Serper & Companies House sources into groundingSources cleanly
       const existingSourceUris = new Set(groundingSources.map((s) => s.uri));
@@ -2220,7 +2573,7 @@ Only include individuals, emails, and phone numbers actually supported by search
           contents: JSON.stringify({
             companyName: company.companyName,
             domain: company.domain,
-            emailPattern: company.emailPattern,
+            emailPattern: websiteContacts.inferredEmailPattern || company.emailPattern,
             region: company.region,
             country,
             companyTier: company.companyTier,
@@ -2231,8 +2584,14 @@ Only include individuals, emails, and phone numbers actually supported by search
             skills,
             activeRoleCriteria,
             existingRoleTargets: company.decisionMakers,
-            serperXraySnippets: serperOrganic.slice(0, 12),
-            companiesHouseActiveOfficers: chOfficers.slice(0, 6),
+            serperXraySnippets: serperOrganic.slice(0, 14),
+            companiesHouseActiveOfficers: chOfficers.slice(0, 8),
+            websiteScrapedContacts: {
+              emails: websiteContacts.emails,
+              phones: websiteContacts.phones,
+              linkedInUrls: websiteContacts.linkedInUrls,
+              leadershipSnippets: websiteContacts.leadershipSnippets,
+            },
             googleSearchGroundingText: groundingNotes.slice(0, 6000),
             googleSearchGroundingSources: indexedGroundingSources.slice(0, 20),
             groundingSupportSnippets: groundingSupportSnippets.slice(0, 15),
@@ -2314,27 +2673,16 @@ STRICT PROVENANCE & CONTACT RULES:
         (!Array.isArray(parsedXray) && typeof parsedXray.companyContactNumber === 'string'
           ? parsedXray.companyContactNumber.trim()
           : '') ||
+        websiteContacts.phones[0] ||
         (regexPhoneMatch ? regexPhoneMatch[0].trim() : '') ||
         company.companyPhone ||
         null;
 
       const allowedSourceUris = new Set<string>(groundingSources.map((g) => g.uri));
 
-      const formatOfficerName = (rawName: string): string => {
-        const trimmed = rawName.trim();
-        if (!trimmed.includes(',')) return trimmed;
-        const [lastPart, firstPart] = trimmed.split(',').map((s) => s.trim());
-        if (!firstPart) return trimmed;
-        const toTitleCase = (s: string) =>
-          s
-            .toLowerCase()
-            .replace(/\b\w/g, (c) => c.toUpperCase());
-        return `${toTitleCase(firstPart)} ${toTitleCase(lastPart)}`.trim();
-      };
-
       const serperFallbackItems: ExtractedItem[] = serperOrganic
         .filter((o) => /linkedin\.com\/in\//i.test(o.link))
-        .slice(0, 5)
+        .slice(0, 6)
         .map((o) => {
           const cleanTitleStr = o.title.replace(/\s*\|\s*LinkedIn.*$/i, '').trim();
           const parts = cleanTitleStr.split(/\s+[-–—]\s+/);
@@ -2362,7 +2710,7 @@ STRICT PROVENANCE & CONTACT RULES:
           };
         });
 
-      const chFallbackItems: ExtractedItem[] = chOfficers.slice(0, 3).map((off) => {
+      const chFallbackItems: ExtractedItem[] = chOfficers.slice(0, 4).map((off) => {
         const cleanOfficerName = formatOfficerName(off.name);
         return {
           fullName: cleanOfficerName,
@@ -2383,7 +2731,7 @@ STRICT PROVENANCE & CONTACT RULES:
       });
 
       const defaultSeatItems: ExtractedItem[] = (
-        company.decisionMakers.length > 0 ? company.decisionMakers : defaultDecisionMakers()
+        companyDms.length > 0 ? companyDms : defaultDecisionMakers()
       ).map((dm) => ({
         fullName: dm.personName?.trim() || `Target ${dm.roleTitle}`,
         currentTitle: dm.roleTitle,
@@ -2392,9 +2740,9 @@ STRICT PROVENANCE & CONTACT RULES:
         targetRoles: mappedRolesLabel,
         location: company.region,
         tenureAndBackgroundSignals: `Target senior leadership seat overseeing ${
-          company.coreTechStack.slice(0, 3).join(', ') || 'engineering delivery'
-        } in ${company.region}.`,
-        contactAngle: company.headhuntingAngle,
+          companyTechStack.slice(0, 3).join(', ') || 'engineering delivery'
+        } in ${company.region || (isZa ? 'South Africa' : 'UK')}.`,
+        contactAngle: company.headhuntingAngle || '',
         confidenceScore: 48,
         groundingSourceIndex: null,
         sourceUrl: null,
@@ -2404,20 +2752,31 @@ STRICT PROVENANCE & CONTACT RULES:
       }));
 
       // Fallback baseline if structured parse returned empty (combine any real officers/serper + hiring seats)
-      const sourceItems: ExtractedItem[] =
+      const combinedDiscovered: ExtractedItem[] =
         extractedItems.length > 0
           ? extractedItems
           : serperFallbackItems.length > 0 || chFallbackItems.length > 0
-          ? [...serperFallbackItems, ...chFallbackItems, ...defaultSeatItems].slice(0, 7)
+          ? [...serperFallbackItems, ...chFallbackItems]
           : defaultSeatItems;
+      const hasNamedInXray = combinedDiscovered.some(
+        (d) =>
+          Boolean(d.fullName) &&
+          !/^(?:target|hiring team|unknown|unidentified)\b/i.test((d.fullName || '').trim())
+      );
+      const sourceItems: ExtractedItem[] = hasNamedInXray
+        ? combinedDiscovered.filter(
+            (d) =>
+              !/^(?:target|hiring team|unknown|unidentified)\b/i.test((d.fullName || '').trim())
+          )
+        : combinedDiscovered;
 
-      const normalizedRecords = sourceItems.slice(0, 8).map((item, idx) => {
+      const normalizedRecords = sourceItems.slice(0, 10).map((item, idx) => {
         const fullName = (
-          item.fullName || `Target ${company.decisionMakers[idx]?.roleTitle || 'Engineering Leader'}`
+          item.fullName || `Target ${companyDms[idx]?.roleTitle || 'Engineering Leader'}`
         ).trim();
         const currentTitle = (
           item.currentTitle ||
-          company.decisionMakers[idx]?.roleTitle ||
+          companyDms[idx]?.roleTitle ||
           'Engineering Leadership'
         ).trim();
 
@@ -2429,18 +2788,25 @@ STRICT PROVENANCE & CONTACT RULES:
             : null;
 
         const rawCandidateUrl = sanitizeHttpUrl(item.sourceUrl);
+        const matchedSiteLinkedIn = matchLinkedInUrlForPerson(
+          fullName,
+          websiteContacts.linkedInUrls
+        );
         const verifiedSourceUrl =
           indexedSource?.uri ||
-          (rawCandidateUrl && allowedSourceUris.has(rawCandidateUrl) ? rawCandidateUrl : null);
+          (rawCandidateUrl && allowedSourceUris.has(rawCandidateUrl) ? rawCandidateUrl : null) ||
+          matchedSiteLinkedIn;
 
         const fromSnippet = Boolean(
-          item.fromPublicSnippet && (verifiedSourceUrl || item.rawSnippet)
+          (item.fromPublicSnippet && (verifiedSourceUrl || item.rawSnippet)) ||
+            matchedSiteLinkedIn
         );
 
         const cleanPublicEmail =
-          typeof item.publicEmail === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.publicEmail.trim())
+          (typeof item.publicEmail === 'string' &&
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.publicEmail.trim())
             ? item.publicEmail.trim()
-            : '';
+            : '') || matchPublicEmailForPerson(fullName, websiteContacts.emails);
         const computedEmail = cleanPublicEmail || inferServerEmail(fullName);
 
         const directPhone =
@@ -2464,13 +2830,14 @@ STRICT PROVENANCE & CONTACT RULES:
           location: (item.location || company.region || (isZa ? 'South Africa' : 'UK')).trim(),
           tenureAndBackgroundSignals: (
             item.tenureAndBackgroundSignals ||
-            `Target leadership profile overseeing ${company.coreTechStack.slice(0, 3).join(', ') || 'software delivery'} in ${company.region}.`
+            `Target leadership profile overseeing ${companyTechStack.slice(0, 3).join(', ') || 'software delivery'} in ${company.region || (isZa ? 'South Africa' : 'UK')}.`
           ).trim(),
           inferredEmail: computedEmail,
           contactNumber: resolvedPhone,
           contactAngle: (
             item.contactAngle ||
-            `Open with a concise 360 market note on ${company.companyName}'s ${company.coreTechStack.slice(0, 3).join(' / ')} footprint and present 2 passive ${targetTitles[0] || 'Senior Engineer'} profiles.`
+            company.headhuntingAngle ||
+            `Open with a concise 360 market note on ${company.companyName}'s ${companyTechStack.slice(0, 3).join(' / ') || 'engineering'} footprint and present 2 passive ${targetTitles[0] || 'Senior Engineer'} profiles.`
           ).trim(),
           outreachStatus: 'Not Contacted' as const,
           notes: '',
@@ -2535,17 +2902,28 @@ STRICT PROVENANCE & CONTACT RULES:
         targetTitles = [],
         skills = [],
         roleSkillMatrix = [],
+        fastMode = false,
       } = (req.body || {}) as {
         country?: MarketCountry;
         company?: SweepCompanyPayload;
         targetTitles?: string[];
         skills?: string[];
         roleSkillMatrix?: RoleCriterionPayload[];
+        fastMode?: boolean;
       };
 
       if (!company?.companyName || typeof company.companyName !== 'string') {
         return res.status(400).json({ error: 'Company context is required for live enrichment.' });
       }
+
+      const companyTechStack = Array.isArray(company.coreTechStack) ? company.coreTechStack : [];
+      const companyJobTitles = Array.isArray(company.exactJobTitlesFound)
+        ? company.exactJobTitlesFound
+        : [];
+      const companyDms = Array.isArray(company.decisionMakers) ? company.decisionMakers : [];
+      const companyOpenRoleCount = Number(company.openRoleCount) || 0;
+      const companyCompType: 'ANNUAL' | 'DAY_RATE' =
+        company.compType === 'DAY_RATE' ? 'DAY_RATE' : 'ANNUAL';
 
       const isZa = country === 'ZA';
       const ai = getGemini();
@@ -2580,11 +2958,9 @@ STRICT PROVENANCE & CONTACT RULES:
         );
 
       const stackTerms = (
-        company.coreTechStack && company.coreTechStack.length > 0
-          ? company.coreTechStack
-          : skills
+        companyTechStack.length > 0 ? companyTechStack : skills
       )
-        .map((s) => s.replace(/"/g, '').trim())
+        .map((s) => String(s || '').replace(/"/g, '').trim())
         .filter(Boolean)
         .slice(0, 3);
       const stackClause =
@@ -2682,16 +3058,22 @@ STRICT PROVENANCE & CONTACT RULES:
         };
 
         try {
-          const [leadRes, stackRes] = await Promise.allSettled([
+          const safeDom = isPublicWebsiteDomainSafe(company.domain);
+          const companyContactQuery = `"${cleanCompany}" (${
+            safeDom ? `site:${safeDom} OR ` : ''
+          }"leadership" OR "team" OR "founders" OR "CTO" OR "Head of Engineering" OR "contact" OR "phone" OR "+44" OR "+27")`;
+          const [leadRes, secondaryRes, contactRes, stackRes] = await Promise.allSettled([
             runSerperQuery(primaryXrayQuery, 10),
-            runSerperQuery(companyStackQuery, 8),
+            runSerperQuery(secondaryXrayQuery, 6),
+            runSerperQuery(companyContactQuery, 6),
+            runSerperQuery(companyStackQuery, 5),
           ]);
 
           const seen = new Set<string>();
           const organic: Array<{ title: string; link: string; snippet: string; date?: string }> =
             [];
 
-          for (const settled of [leadRes, stackRes]) {
+          for (const settled of [leadRes, secondaryRes, contactRes, stackRes]) {
             if (settled.status !== 'fulfilled') continue;
             for (const item of settled.value.organic || []) {
               const link = sanitizeHttpUrl(item.link);
@@ -2706,7 +3088,11 @@ STRICT PROVENANCE & CONTACT RULES:
             }
           }
 
-          const anyFulfilled = leadRes.status === 'fulfilled' || stackRes.status === 'fulfilled';
+          const anyFulfilled =
+            leadRes.status === 'fulfilled' ||
+            secondaryRes.status === 'fulfilled' ||
+            contactRes.status === 'fulfilled' ||
+            stackRes.status === 'fulfilled';
           if (!anyFulfilled) {
             return {
               status: {
@@ -2909,10 +3295,10 @@ STRICT PROVENANCE & CONTACT RULES:
                   }>;
                 };
                 officers = (oJson.items || [])
-                  .filter((o) => !o.resigned_on && o.name)
-                  .slice(0, 8)
+                  .filter((o) => !o.resigned_on && o.name && !isCorporateOfficerName(o.name))
+                  .slice(0, 10)
                   .map((o) => ({
-                    name: (o.name || '').trim(),
+                    name: formatOfficerName(o.name || ''),
                     role: (o.officer_role || 'director').replace(/-/g, ' '),
                     appointedOn: o.appointed_on || null,
                   }));
@@ -2959,8 +3345,8 @@ STRICT PROVENANCE & CONTACT RULES:
           }
         }
 
-        // Path 2: Google Search Grounding for public Companies House / CIPC registry records
-        if (ai) {
+        // Path 2: Google Search Grounding for public Companies House / CIPC registry records (skipped in fastMode bulk export)
+        if (ai && !fastMode) {
           try {
             const regPrompt = isZa
               ? `Search CIPC / BizPortal and official South African corporate registry listings for "${cleanCompany}" (${company.domain}). Provide: (1) Registration / Enterprise Number if publicly indexed, (2) Status (e.g. In Business), (3) Registration Date, (4) Registered office city in South Africa, and (5) Any publicly listed Directors / Executives.`
@@ -2970,9 +3356,12 @@ STRICT PROVENANCE & CONTACT RULES:
               ai.models.generateContent({
                 model: 'gemini-4-hydrogen',
                 contents: regPrompt,
-                config: { tools: [{ googleSearch: {} }] },
+                config: {
+                  tools: [{ googleSearch: {} }],
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                },
               }),
-              15000,
+              24000,
               'registry-grounding'
             );
 
@@ -3090,6 +3479,10 @@ STRICT PROVENANCE & CONTACT RULES:
           postedAt: string | null;
           salaryLabel: string | null;
           url: string;
+          applyUrl?: string | null;
+          descriptionPlain?: string | null;
+          descriptionSummary?: string | null;
+          sections?: JobDescriptionSections;
         }
         if (!adzunaId || !adzunaKey) {
           return {
@@ -3102,8 +3495,8 @@ STRICT PROVENANCE & CONTACT RULES:
             listings: [] as AdzunaListing[],
             salaryMin: null as number | null,
             salaryMax: null as number | null,
-            compType: company.compType,
-            daysOpen: company.daysOpen,
+            compType: companyCompType,
+            daysOpen: company.daysOpen ?? null,
             sources: [] as SourceEntry[],
           };
         }
@@ -3126,6 +3519,7 @@ STRICT PROVENANCE & CONTACT RULES:
               redirect_url?: string;
               salary_min?: number;
               salary_max?: number;
+              description?: string;
               company?: { display_name?: string };
               location?: { display_name?: string };
             }>;
@@ -3172,16 +3566,30 @@ STRICT PROVENANCE & CONTACT RULES:
                 ? `Up to ${sym}${sMax.toLocaleString()}`
                 : null;
 
+            const cleanJobTitle = (job.title || 'Open Role').trim();
+            const cleanJobLoc = (job.location?.display_name || company.region || (isZa ? 'South Africa' : 'UK')).trim();
+            const formattedDesc = normalizeJobDescription(job.description, {
+              title: cleanJobTitle,
+              companyName: cleanCompany,
+              location: cleanJobLoc,
+              salaryRange: salaryLabel,
+              techStack: companyTechStack,
+            });
+
             listings.push({
-              title: (job.title || 'Open Role').trim(),
-              location: (job.location?.display_name || company.region || (isZa ? 'South Africa' : 'UK')).trim(),
+              title: cleanJobTitle,
+              location: cleanJobLoc,
               postedAt: job.created ? job.created.slice(0, 10) : null,
               salaryLabel,
               url: jobUrl,
+              applyUrl: jobUrl,
+              descriptionPlain: formattedDesc.descriptionPlain,
+              descriptionSummary: formattedDesc.descriptionSummary,
+              sections: formattedDesc.sections,
             });
             sources.push({
               uri: jobUrl,
-              title: `${(job.title || 'Job Posting').trim()} — Adzuna ${isZa ? 'ZA' : 'UK'}`,
+              title: `${cleanJobTitle} — Adzuna ${isZa ? 'ZA' : 'UK'}`,
               channel: 'adzuna_jobs',
             });
           }
@@ -3226,17 +3634,17 @@ STRICT PROVENANCE & CONTACT RULES:
             listings: [],
             salaryMin: null,
             salaryMax: null,
-            compType: company.compType,
-            daysOpen: company.daysOpen,
+            compType: companyCompType,
+            daysOpen: company.daysOpen ?? null,
             sources: [],
           };
         }
       })();
 
       // ----------------------------------------------------------------------
-      // Channel D: Gemini Live Web & X-Ray Grounding
+      // Channel D: Gemini Live Web & X-Ray Grounding (deferred/capped in fastMode)
       // ----------------------------------------------------------------------
-      const channelDPromise = (async () => {
+      const runChannelD = async (timeoutMs: number, preferredModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite') => {
         if (!ai) {
           return {
             status: {
@@ -3251,12 +3659,12 @@ STRICT PROVENANCE & CONTACT RULES:
           };
         }
 
-        const groundingPrompt = `Search public web sources, LinkedIn profile snippets, company leadership/about/contact pages, engineering blogs, and recent news for "${company.companyName}" (${company.domain}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
+        const groundingPrompt = `Search public web sources, LinkedIn profile snippets, company leadership/about/contact pages, engineering blogs, and recent news for "${company.companyName}" (${company.domain || ''}) in ${company.region || (isZa ? 'South Africa' : 'UK')}.
 Gather verifiable intelligence on:
 1) Recent hiring news, expansion, funding rounds, or product launches.
 2) Senior leadership & hiring decision-makers relevant to ${targetTitles.slice(0, 6).join(', ') || 'Engineering & Talent'} (${isTalentOrOnboardingMap ? 'VP People / Chief People Officer, Head of Talent Acquisition, Head of People Ops / RecOps, CTO / VP Engineering' : 'CTO, VP Engineering, Head of Engineering, Engineering Manager, Head of Talent Acquisition'}) — include Full Name, Exact Current Title, City/Location, any public email or phone number, and snippet background.
 3) Core tech stack & operational tooling signals.
-4) Official website domain, published corporate contact phone / office switchboard number, and standard corporate email format (e.g. first.last@${company.domain}).
+4) Official website domain, published corporate contact phone / office switchboard number, and standard corporate email format (e.g. first.last@${company.domain || 'company.co.uk'}).
 Only report individuals, emails, and phone numbers supported by search results.`;
 
         const runGround = async (model: string) =>
@@ -3264,20 +3672,28 @@ Only report individuals, emails, and phone numbers supported by search results.`
             ai.models.generateContent({
               model,
               contents: groundingPrompt,
-              config: { tools: [{ googleSearch: {} }] },
+              config: {
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: {
+                  thinkingLevel:
+                    model === 'gemini-3.5-flash-lite'
+                      ? ThinkingLevel.MINIMAL
+                      : ThinkingLevel.LOW,
+                },
+              },
             }),
-            18000,
+            timeoutMs,
             `enrich-${model}`
           );
 
         try {
           let gRes;
           try {
-            gRes = await runGround('gemini-4-hydrogen');
+            gRes = await runGround(preferredModel);
           } catch (err1) {
             if (!isRetryableGeminiError(err1)) throw err1;
             await new Promise((r) => setTimeout(r, 350));
-            gRes = await runGround('gemini-3.1-flash-lite');
+            gRes = await runGround('gemini-3.5-flash-lite');
           }
 
           const groundingNotes = gRes.text || '';
@@ -3338,14 +3754,37 @@ Only report individuals, emails, and phone numbers supported by search results.`
             supportSnippets: [] as Array<{ text: string; sourceIndices: number[] }>,
           };
         }
-      })();
+      };
 
-      const [resA, resB, resC, resD] = await Promise.all([
+      const [resA, resB, resC, resE, resDInitial] = await Promise.all([
         channelAPromise,
         channelBPromise,
         channelCPromise,
-        channelDPromise,
+        scrapeCompanyWebsiteContacts(company.domain),
+        fastMode
+          ? Promise.resolve({
+              status: {
+                channel: 'gemini_grounding' as const,
+                label: 'Gemini Search Grounding',
+                status: 'fallback_grounding' as const,
+                detail: 'Fast mode',
+                itemCount: 0,
+              },
+              groundingNotes: '',
+              sources: [] as SourceEntry[],
+              supportSnippets: [] as Array<{ text: string; sourceIndices: number[] }>,
+            })
+          : runChannelD(28000, 'gemini-4-hydrogen'),
       ]);
+
+      const directNamedCount =
+        resA.organic.filter((o) => /linkedin\.com\/in\//i.test(o.link)).length +
+        resB.data.officers.length +
+        resE.linkedInUrls.length;
+      const resD =
+        fastMode && ai && directNamedCount < 2
+          ? await runChannelD(16000, 'gemini-4-hydrogen')
+          : resDInitial;
 
       const channelStatuses: ChannelStatusPayload[] = [
         resD.status,
@@ -3370,6 +3809,13 @@ Only report individuals, emails, and phone numbers supported by search results.`
       resD.sources.forEach(pushSource);
       resB.data.sources.forEach(pushSource);
       resC.sources.forEach(pushSource);
+      resE.visitedUrls.forEach((siteUrl) =>
+        pushSource({
+          uri: siteUrl,
+          title: `${cleanCompany} Official Website`,
+          channel: 'gemini_grounding',
+        })
+      );
 
       const indexedSources = combinedSources.map((s, index) => ({
         index,
@@ -3499,31 +3945,45 @@ Only report individuals, emails, and phone numbers supported by search results.`
 
       let synthesized: MergedEnrichResponse = {};
 
-      if (ai) {
+      const hasSnippetsForExtraction =
+        !fastMode ||
+        resA.organic.length > 0 ||
+        resB.data.officers.length > 0 ||
+        resD.groundingNotes.trim().length > 0 ||
+        resE.leadershipSnippets.trim().length > 0 ||
+        resE.emails.length > 0 ||
+        resE.linkedInUrls.length > 0;
+
+      if (ai && hasSnippetsForExtraction) {
         try {
           const synthText = await callGeminiWithFallback({
             ai,
+            timeoutMs: fastMode ? 22000 : 36000,
             contents: JSON.stringify({
               country,
               existingCompany: {
                 companyName: company.companyName,
                 domain: company.domain,
-                emailPattern: company.emailPattern,
+                emailPattern: resE.inferredEmailPattern || company.emailPattern,
                 region: company.region,
                 companyTier: company.companyTier,
-                coreTechStack: company.coreTechStack,
-                exactJobTitlesFound: company.exactJobTitlesFound,
-                openRoleCount: company.openRoleCount,
+                coreTechStack: companyTechStack.slice(0, 8),
+                exactJobTitlesFound: companyJobTitles.slice(0, 6),
+                openRoleCount: companyOpenRoleCount,
                 salaryMinGbp: company.salaryMinGbp,
                 salaryMaxGbp: company.salaryMaxGbp,
-                compType: company.compType,
-                headhuntingAngle: company.headhuntingAngle,
-                decisionMakers: company.decisionMakers,
+                compType: companyCompType,
+                headhuntingAngle: (company.headhuntingAngle || '').slice(0, 260),
+                decisionMakers: companyDms.slice(0, 5),
               },
-              targetSearchTitles: targetTitles,
-              skills,
-              activeRoleCriteria,
-              channelA_serperXrayResults: resA.organic.slice(0, 14),
+              targetSearchTitles: targetTitles.slice(0, 8),
+              skills: (skills || []).slice(0, 12),
+              activeRoleCriteria: (activeRoleCriteria || []).slice(0, 6),
+              channelA_serperXrayResults: resA.organic.slice(0, 14).map((o) => ({
+                title: o.title,
+                link: o.link,
+                snippet: (o.snippet || '').slice(0, 240),
+              })),
               channelB_registryData: {
                 provider: resB.data.provider,
                 companyNumber: resB.data.companyNumber,
@@ -3532,20 +3992,37 @@ Only report individuals, emails, and phone numbers supported by search results.`
                 dateOfCreation: resB.data.dateOfCreation,
                 sicCodes: resB.data.sicCodes,
                 registeredOfficeAddress: resB.data.registeredOfficeAddress,
-                officers: resB.data.officers,
-                groundingNotes: resB.data.groundingNotes,
+                officers: resB.data.officers.slice(0, 8),
+                groundingNotes: (resB.data.groundingNotes || '').slice(0, 1800),
               },
-              channelC_adzunaLiveJobs: resC.listings,
-              channelD_geminiGroundingNotes: resD.groundingNotes.slice(0, 6500),
-              channelD_groundingSupports: resD.supportSnippets.slice(0, 14),
-              indexedSources: indexedSources.slice(0, 28),
+              channelC_adzunaLiveJobs: resC.listings.slice(0, 6).map((l) => ({
+                title: l.title,
+                location: l.location,
+                salaryLabel: l.salaryLabel,
+                postedAt: l.postedAt,
+                url: l.url,
+              })),
+              channelD_geminiGroundingNotes: resD.groundingNotes.slice(0, 3200),
+              channelD_groundingSupports: resD.supportSnippets.slice(0, 8).map((s) => ({
+                text: s.text.slice(0, 220),
+                sourceIndices: s.sourceIndices,
+              })),
+              channelE_websiteContacts: {
+                emails: resE.emails,
+                phones: resE.phones,
+                linkedInUrls: resE.linkedInUrls,
+                inferredEmailPattern: resE.inferredEmailPattern,
+                leadershipSnippets: resE.leadershipSnippets,
+              },
+              indexedSources: indexedSources.slice(0, 20),
             }),
             systemInstruction: `You are an elite ${isZa ? 'South African' : 'UK'} 360 recruitment market intelligence analyst merging 4 live enrichment channels (Serper X-Ray, Company Registry, Adzuna Jobs, Gemini Google Search Grounding) for ${company.companyName}.
+Keep string fields concise (1-2 sentences max per note/angle) and return 4 to 7 structured decision-maker records.
 Output strict JSON matching the schema:
 1. companyOverview: Merge verified registry fields (companyNumber, companyStatus, dateOfCreation, sicCodes, registeredOfficeAddress), published corporate office/switchboard phone number (companyPhone — ONLY if found in snippets, else null), HQ region, confirmed domain & corporate emailPattern (e.g. "{first}.{last}@domain.co.uk"), enriched coreTechStack (up to 10 concrete tools/technologies), estimatedEngTeamSize, recentHiringNews, refined headhuntingAngle, salaryMinGbp/salaryMaxGbp/compType, openRoleCount, and exactJobTitlesFound.
 2. decisionMakers: Return 4 to 7 structured decision-maker & hiring-manager records covering Economic Buyers, Hiring Managers for targetSearchTitles (${targetTitles.slice(0, 6).join(', ') || 'Engineering Roles'}), Technical Leads, and Talent Gatekeepers.
 STRICT PROVENANCE RULES:
-- Extract EVERY real named executive, engineering leader, talent leader, or statutory director supported by Channel A (Serper), Channel B (Registry officers), or Channel D (Gemini Grounding). Set targetRoles to the role(s) they hire from targetSearchTitles, publicEmail/contactNumber ONLY if explicitly found in snippets (else null), fromPublicSnippet = true, confidenceScore 78-97, sourceIndex into indexedSources, and rawSnippet quote.
+- Extract EVERY real named executive, engineering leader, talent leader, or statutory director supported by Channel A (Serper), Channel B (Registry officers), or Channel D (Gemini Grounding). Set targetRoles to the role(s) they hire from targetSearchTitles, publicEmail/contactNumber ONLY if explicitly found in snippets (else null), fromPublicSnippet = true, confidenceScore 78-97, sourceIndex into indexedSources, and concise rawSnippet quote.
 - NEVER fabricate fake names, fake emails, fake phone numbers, or fake URLs. Fill remaining uncovered leadership seats using role targets ("Target CTO / VP of Engineering", etc.) with fromPublicSnippet = false, sourceIndex = null, rawSnippet = null, publicEmail = null, contactNumber = null, confidenceScore 40-60.
 - roleType MUST be one of: "Economic Buyer", "Hiring Manager", "Technical Lead", "Talent Gatekeeper".
 - contactAngle must be a crisp 1-2 sentence 360 BD/MPC or calibration hook tailored to ${company.companyName}.`,
@@ -3612,11 +4089,11 @@ STRICT PROVENANCE RULES:
               },
               required: ['companyOverview', 'decisionMakers'],
             },
-            maxOutputTokens: 6144,
           });
           synthesized = safeParseJson<MergedEnrichResponse>(synthText, {});
         } catch (synthErr) {
-          console.warn('[market-map/enrich-live] Merge fallback used:', synthErr);
+          const reason = synthErr instanceof Error ? synthErr.message : String(synthErr);
+          console.info(`[market-map/enrich-live] Deterministic multi-channel merge used (${reason})`);
         }
       }
 
@@ -3627,7 +4104,7 @@ STRICT PROVENANCE RULES:
         country
       );
       const resolvedPattern = normalizeEmailPattern(
-        ov.emailPattern || company.emailPattern,
+        resE.inferredEmailPattern || ov.emailPattern || company.emailPattern,
         resolvedDomain
       );
 
@@ -3675,67 +4152,89 @@ STRICT PROVENANCE RULES:
           ...(Array.isArray(ov.exactJobTitlesFound)
             ? ov.exactJobTitlesFound.map(String).filter(Boolean)
             : []),
-          ...company.exactJobTitlesFound,
+          ...companyJobTitles,
         ])
       ).slice(0, 10);
 
       const resolvedOpenRoleCount =
         resC.listings.length > 0
           ? Math.max(resC.listings.length, Number(ov.openRoleCount) || 0)
-          : Math.max(company.openRoleCount, Number(ov.openRoleCount) || 0);
+          : Math.max(companyOpenRoleCount, Number(ov.openRoleCount) || 0);
 
       const resolvedHiringStatus: 'ACTIVE' | 'ESTABLISHED' =
         resC.listings.length > 0 || resolvedOpenRoleCount > 0
           ? 'ACTIVE'
-          : company.hiringStatus;
+          : company.hiringStatus || 'ESTABLISHED';
 
       const resolvedSalMin =
         resC.salaryMin ??
         (typeof ov.salaryMinGbp === 'number' && ov.salaryMinGbp > 0
           ? ov.salaryMinGbp
-          : company.salaryMinGbp);
+          : company.salaryMinGbp ?? null);
       const resolvedSalMax =
         resC.salaryMax ??
         (typeof ov.salaryMaxGbp === 'number' && ov.salaryMaxGbp > 0
           ? ov.salaryMaxGbp
-          : company.salaryMaxGbp);
+          : company.salaryMaxGbp ?? null);
       const dayThreshold = isZa ? 18000 : 2500;
       const resolvedCompType: 'ANNUAL' | 'DAY_RATE' =
         resC.listings.length > 0
           ? resC.compType
           : ov.compType === 'DAY_RATE' || (resolvedSalMax !== null && resolvedSalMax < dayThreshold)
           ? 'DAY_RATE'
-          : company.compType;
+          : companyCompType;
 
       const mergedTechStack = Array.from(
         new Set([
           ...(Array.isArray(ov.coreTechStack)
             ? ov.coreTechStack.map(String).filter(Boolean)
             : []),
-          ...company.coreTechStack,
+          ...companyTechStack,
         ])
       ).slice(0, 10);
 
+      const snippetTextForPhone = [
+        resD.groundingNotes,
+        resB.data.groundingNotes,
+        ...resA.organic.map((s) => `${s.title} ${s.snippet}`),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const regexPhoneMatch = snippetTextForPhone.match(
+        /(?:\+44\s?(?:\(0\)\s?)?|0(?:20|1\d{2,3}|3\d{2}|800|808|845|7\d{3})|\+27\s?(?:\(0\)\s?)?)(?:[\s-]?\d){6,10}/
+      );
+
       const resolvedCompanyPhone =
-        typeof ov.companyPhone === 'string' && /[0-9]{6,}/.test(ov.companyPhone)
+        (typeof ov.companyPhone === 'string' && /[0-9]{6,}/.test(ov.companyPhone)
           ? ov.companyPhone.trim()
-          : company.companyPhone || null;
+          : '') ||
+        resE.phones[0] ||
+        (regexPhoneMatch ? regexPhoneMatch[0].trim() : '') ||
+        company.companyPhone ||
+        null;
+
+      const resolvedRegionFinal =
+        resolvedRegion || (isZa ? 'South Africa' : 'UK');
+      const resolvedHeadhuntingAngle =
+        (ov.headhuntingAngle?.trim() ||
+          company.headhuntingAngle ||
+          `Targeted 360 recruitment outreach for ${company.companyName} in ${resolvedRegionFinal}.`).trim();
 
       const nowIso = new Date().toISOString();
       const companyPatch = {
         domain: resolvedDomain,
         emailPattern: resolvedPattern,
-        region: resolvedRegion,
+        region: resolvedRegionFinal,
         hiringStatus: resolvedHiringStatus,
         openRoleCount: resolvedOpenRoleCount,
         exactJobTitlesFound: mergedTitles,
         salaryMinGbp: resolvedSalMin,
         salaryMaxGbp: resolvedSalMax,
         compType: resolvedCompType,
-        daysOpen: resC.daysOpen ?? company.daysOpen,
-        coreTechStack: mergedTechStack.length > 0 ? mergedTechStack : company.coreTechStack,
+        daysOpen: resC.daysOpen ?? company.daysOpen ?? null,
+        coreTechStack: mergedTechStack.length > 0 ? mergedTechStack : companyTechStack,
         estimatedEngTeamSize:
-          ov.estimatedEngTeamSize?.trim() || company.estimatedEngTeamSize,
+          ov.estimatedEngTeamSize?.trim() || company.estimatedEngTeamSize || '',
         companyNumber: resolvedCompanyNumber,
         companyStatus: resolvedCompanyStatus,
         dateOfCreation: resolvedDateOfCreation,
@@ -3744,12 +4243,14 @@ STRICT PROVENANCE RULES:
         companyPhone: resolvedCompanyPhone,
         registryUrl: resB.data.registryUrl,
         recentHiringNews: ov.recentHiringNews?.trim() || null,
-        headhuntingAngle: ov.headhuntingAngle?.trim() || company.headhuntingAngle,
+        headhuntingAngle: resolvedHeadhuntingAngle,
         liveJobListings: resC.listings,
         sampleJobUrls:
           resC.listings.length > 0
             ? resC.listings.slice(0, 4).map((l) => l.url)
-            : company.sampleJobUrls,
+            : Array.isArray(company.sampleJobUrls)
+            ? company.sampleJobUrls
+            : [],
         lastEnrichedAtUtc: nowIso,
       };
 
@@ -3758,7 +4259,7 @@ STRICT PROVENANCE RULES:
 
       const serperFallbackDms = resA.organic
         .filter((o) => /linkedin\.com\/in\//i.test(o.link))
-        .slice(0, 5)
+        .slice(0, 12)
         .map((o) => {
           const cleanTitleStr = o.title.replace(/\s*\|\s*LinkedIn.*$/i, '').trim();
           const parts = cleanTitleStr.split(/\s+[-–—]\s+/);
@@ -3779,10 +4280,10 @@ STRICT PROVENANCE RULES:
             location: resolvedRegion,
             tenureAndBackgroundSignals:
               o.snippet?.trim() ||
-              `Indexed LinkedIn profile for ${company.companyName} in ${resolvedRegion}.`,
+              `Indexed LinkedIn profile for ${company.companyName} in ${resolvedRegionFinal}.`,
             publicEmail: null as string | null,
             contactNumber: null as string | null,
-            contactAngle: companyPatch.headhuntingAngle,
+            contactAngle: resolvedHeadhuntingAngle,
             confidenceScore: 86,
             sourceIndex: srcIdx >= 0 ? srcIdx : null,
             rawSnippet: o.snippet?.trim() || o.title,
@@ -3790,32 +4291,39 @@ STRICT PROVENANCE RULES:
           };
         });
 
-      // Normalize Decision Makers list (merge synthesized + deterministic fallback if empty)
-      const rawDms =
+      const registryOfficerDms = resB.data.officers
+        .filter((off) => !isCorporateOfficerName(off.name))
+        .map((off) => {
+          const cleanOfficerName = formatOfficerName(off.name);
+          return {
+            fullName: cleanOfficerName,
+            currentTitle: `Statutory ${off.role}`,
+            roleType: 'Economic Buyer',
+            department: 'Executive Board',
+            targetRoles: mappedRolesLabel,
+            location: resolvedRegionFinal,
+            tenureAndBackgroundSignals: off.appointedOn
+              ? `Official UK Companies House officer appointed ${off.appointedOn}.`
+              : 'Listed active UK Companies House officer.',
+            publicEmail: null as string | null,
+            contactNumber: null as string | null,
+            contactAngle: resolvedHeadhuntingAngle,
+            confidenceScore: 92,
+            sourceIndex: combinedSources.findIndex((s) => s.channel === 'company_registry'),
+            rawSnippet: `${cleanOfficerName} — ${off.role}`,
+            fromPublicSnippet: true,
+          };
+        });
+
+      // Normalize Decision Makers list: combine AI-synthesized contacts with any unrepresented Serper LinkedIn & Registry officers
+      const baseDms =
         Array.isArray(synthesized.decisionMakers) && synthesized.decisionMakers.length > 0
-          ? synthesized.decisionMakers
+          ? [...synthesized.decisionMakers]
           : [
               ...serperFallbackDms,
-              ...resB.data.officers.slice(0, 3).map((off) => ({
-                fullName: off.name,
-                currentTitle: `Statutory ${off.role}`,
-                roleType: 'Economic Buyer',
-                department: 'Executive Board',
-                targetRoles: mappedRolesLabel,
-                location: resolvedRegion,
-                tenureAndBackgroundSignals: off.appointedOn
-                  ? `Official UK Companies House officer appointed ${off.appointedOn}.`
-                  : 'Listed active UK Companies House officer.',
-                publicEmail: null as string | null,
-                contactNumber: null as string | null,
-                contactAngle: companyPatch.headhuntingAngle,
-                confidenceScore: 92,
-                sourceIndex: combinedSources.findIndex((s) => s.channel === 'company_registry'),
-                rawSnippet: `${off.name} — ${off.role}`,
-                fromPublicSnippet: true,
-              })),
-              ...(company.decisionMakers.length > 0
-                ? company.decisionMakers
+              ...registryOfficerDms,
+              ...(companyDms.length > 0
+                ? companyDms
                 : defaultDecisionMakers()
               ).map((dm) => ({
                 fullName: dm.personName?.trim() || `Target ${dm.roleTitle}`,
@@ -3823,11 +4331,11 @@ STRICT PROVENANCE RULES:
                 roleType: sanitizeRoleType(`${dm.decisionMakerType} ${dm.roleTitle}`),
                 department: dm.department,
                 targetRoles: mappedRolesLabel,
-                location: resolvedRegion,
-                tenureAndBackgroundSignals: `Target seat overseeing ${mergedTechStack.slice(0, 3).join(', ') || 'delivery'} in ${resolvedRegion}.`,
+                location: resolvedRegionFinal,
+                tenureAndBackgroundSignals: `Target seat overseeing ${mergedTechStack.slice(0, 3).join(', ') || 'delivery'} in ${resolvedRegionFinal}.`,
                 publicEmail: null as string | null,
                 contactNumber: null as string | null,
-                contactAngle: companyPatch.headhuntingAngle,
+                contactAngle: resolvedHeadhuntingAngle,
                 confidenceScore: 52,
                 sourceIndex: null,
                 rawSnippet: null,
@@ -3835,7 +4343,29 @@ STRICT PROVENANCE RULES:
               })),
             ];
 
-      const normalizedRecords = rawDms.slice(0, 8).map((item, idx) => {
+      const seenDmNames = new Set(
+        baseDms.map((d) => (d.fullName || '').toLowerCase().trim()).filter(Boolean)
+      );
+      for (const extra of [...serperFallbackDms, ...registryOfficerDms]) {
+        const nameKey = (extra.fullName || '').toLowerCase().trim();
+        if (!nameKey || seenDmNames.has(nameKey)) continue;
+        seenDmNames.add(nameKey);
+        baseDms.push(extra);
+      }
+
+      const hasAnyNamedDm = baseDms.some(
+        (d) =>
+          Boolean(d.fullName) &&
+          !/^(?:target|hiring team|unknown|unidentified)\b/i.test((d.fullName || '').trim())
+      );
+      const filteredDms = hasAnyNamedDm
+        ? baseDms.filter(
+            (d) =>
+              !/^(?:target|hiring team|unknown|unidentified)\b/i.test((d.fullName || '').trim())
+          )
+        : baseDms;
+
+      const normalizedRecords = filteredDms.slice(0, 25).map((item, idx) => {
         const fullName = (item.fullName || `Target Leadership Seat ${idx + 1}`).trim();
         const currentTitle = (item.currentTitle || 'Leadership').trim();
         const srcObj =
@@ -3844,12 +4374,17 @@ STRICT PROVENANCE RULES:
           item.sourceIndex < combinedSources.length
             ? combinedSources[item.sourceIndex]
             : null;
-        const fromSnippet = Boolean(item.fromPublicSnippet && (srcObj || item.rawSnippet));
+        const matchedSiteLinkedIn = matchLinkedInUrlForPerson(fullName, resE.linkedInUrls);
+        const resolvedSourceUri = srcObj?.uri || matchedSiteLinkedIn || null;
+        const fromSnippet = Boolean(
+          (item.fromPublicSnippet && (resolvedSourceUri || item.rawSnippet)) ||
+            matchedSiteLinkedIn
+        );
         const cleanPublicEmail =
-          typeof item.publicEmail === 'string' &&
+          (typeof item.publicEmail === 'string' &&
           /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.publicEmail.trim())
             ? item.publicEmail.trim()
-            : '';
+            : '') || matchPublicEmailForPerson(fullName, resE.emails);
         const computedEmail =
           cleanPublicEmail || inferServerEmail(fullName, resolvedDomain, resolvedPattern);
         const directPhone =
@@ -3868,23 +4403,23 @@ STRICT PROVENANCE RULES:
           roleType: sanitizeRoleType(item.roleType || currentTitle),
           department: (item.department || 'Leadership').trim(),
           targetRoles: (item.targetRoles || mappedRolesLabel).trim(),
-          location: (item.location || resolvedRegion || (isZa ? 'South Africa' : 'UK')).trim(),
+          location: (item.location || resolvedRegionFinal || (isZa ? 'South Africa' : 'UK')).trim(),
           tenureAndBackgroundSignals: (
             item.tenureAndBackgroundSignals ||
-            `Oversight of ${mergedTechStack.slice(0, 3).join(', ') || 'product & talent delivery'} in ${resolvedRegion}.`
+            `Oversight of ${mergedTechStack.slice(0, 3).join(', ') || 'product & talent delivery'} in ${resolvedRegionFinal}.`
           ).trim(),
           inferredEmail: computedEmail,
           contactNumber: resolvedPhone,
-          contactAngle: (item.contactAngle || companyPatch.headhuntingAngle).trim(),
+          contactAngle: (item.contactAngle || resolvedHeadhuntingAngle).trim(),
           outreachStatus: 'Not Contacted' as const,
           notes: '',
           confidenceScore: Math.max(
             25,
             Math.min(99, Number(item.confidenceScore) || (fromSnippet ? 86 : 50))
           ),
-          sourceUrl: srcObj?.uri || null,
-          sourceTitle: srcObj?.title || null,
-          sourceChannel: srcObj?.channel || null,
+          sourceUrl: resolvedSourceUri,
+          sourceTitle: srcObj?.title || (matchedSiteLinkedIn ? `${fullName} — LinkedIn` : null),
+          sourceChannel: srcObj?.channel || (matchedSiteLinkedIn ? 'serper_xray' : null),
           rawSnippet: item.rawSnippet || null,
           xrayQueryUsed: individualQuery,
           xraySearchUrl: `https://www.google.com/search?q=${encodeURIComponent(individualQuery)}`,
@@ -4174,16 +4709,20 @@ STRICT PROVENANCE RULES:
 
       const looksLikeHtml =
         contentType.includes('text/html') ||
-        /^<!doctype\s+html/i.test(trimmedText) ||
-        /^<html/i.test(trimmedText);
+        contentType.includes('application/xhtml') ||
+        /^<(?:!doctype|html|head|body|meta|title|script|div)\b/i.test(trimmedText) ||
+        (/<html[\s>]/i.test(trimmedText) && /<\/html>/i.test(trimmedText));
 
       if (looksLikeHtml) {
+        const redirectedToLogin =
+          upstream.redirected && /accounts\.google|login|signin|auth/i.test(upstream.url || '');
         return res.status(502).json({
           ok: false,
           status: upstream.status,
           targetUrl: parsedUrl.toString(),
-          error:
-            'Target Expertism_ATS URL returned an HTML page instead of a JSON API response. Verify your endpoint path (e.g. /api/leads/import) or sign-in requirement on Expertism_ATS, or download/copy the JSON bundle from Export to ATS.',
+          error: redirectedToLogin
+            ? 'Target Expertism_ATS URL redirected to a sign-in page instead of a JSON API. Use Direct Tab Handoff ("Send to Expertism_ATS"), Supabase Sync, or Download .json.'
+            : 'Target Expertism_ATS URL returned an HTML page instead of a JSON API response. Verify your endpoint path (e.g. /api/leads/import), or use Direct Tab Handoff / Supabase Sync / Download .json in Export to ATS.',
         });
       }
 
@@ -4204,6 +4743,37 @@ STRICT PROVENANCE RULES:
           upstreamResponse = JSON.parse(trimmedText);
         } catch {
           upstreamResponse = trimmedText.slice(0, 400);
+        }
+      }
+
+      // Inspect structured JSON response for partial or logical errors even on HTTP 200
+      if (upstreamResponse && typeof upstreamResponse === 'object' && !Array.isArray(upstreamResponse)) {
+        const upObj = upstreamResponse as Record<string, unknown>;
+        const statusStr = typeof upObj.status === 'string' ? upObj.status.toLowerCase() : '';
+        const hasErrorsArray = Array.isArray(upObj.errors) && upObj.errors.length > 0;
+        const hasErrorString = typeof upObj.error === 'string' && upObj.error.trim().length > 0;
+        if (
+          upObj.ok === false ||
+          upObj.success === false ||
+          statusStr === 'error' ||
+          statusStr === 'failed' ||
+          hasErrorString ||
+          hasErrorsArray
+        ) {
+          const reason = hasErrorString
+            ? String(upObj.error).trim()
+            : typeof upObj.message === 'string' && upObj.message.trim()
+            ? upObj.message.trim()
+            : hasErrorsArray
+            ? String((upObj.errors as unknown[])[0])
+            : 'Upstream Expertism_ATS endpoint rejected payload.';
+          return res.status(502).json({
+            ok: false,
+            status: upstream.status,
+            targetUrl: parsedUrl.toString(),
+            error: reason,
+            upstreamResponse,
+          });
         }
       }
 
